@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "前端接口调用健康度巡检 (API Health Audit)",
+  "version": "1.0.0",
+  "description": "实时排查页面中的重复接口调用与大量详情接口（N+1 并发风暴），支持 SPA 路由分组与一键复制 AI 修复诊断单。",
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "tabs"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "打开前端接口健康度巡检侧边栏"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "inject.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "all_frames": false
+    }
+  ]
+}

@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chrome Side Panel 实时运行沙箱</title>
+    <link rel="stylesheet" href="/chrome-extension/sidepanel.css" />
+  </head>
+  <body>
+    <div class="sp-shell">
+      <header class="sp-topbar">
+        <div class="sp-domain-row">
+          <div class="sp-domain-info">
+            <span id="status-indicator" class="sp-status-dot" aria-hidden="true"></span>
+            <span id="current-hostname" class="sp-hostname" title="当前标签页域名">正在连接标签页...</span>
+            <span id="monitor-mode-text" class="sp-mode-tag">检测中</span>
+          </div>
+          <div class="sp-domain-actions">
+            <button
+              type="button"
+              id="btn-whitelist-domain"
+              class="sp-btn sp-btn-primary sp-hidden"
+              title="将当前域名加入监控白名单"
+            >
+              监控当前域名
+            </button>
+            <label class="sp-switch" title="开启或暂停当前域名接口巡检">
+              <input type="checkbox" id="toggle-domain-monitor" aria-label="当前站点监控开关" />
+              <span class="sp-switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="sp-toolbar-row">
+          <div class="sp-global-metrics" id="global-summary-bar">
+            <span>总请求 <strong id="sum-requests">0</strong></span>
+            <span class="sp-sep">·</span>
+            <span class="sp-metric-dup">重复 <strong id="sum-duplicates">0</strong></span>
+            <span class="sp-sep">·</span>
+            <span class="sp-metric-storm">N+1 <strong id="sum-storms">0</strong></span>
+          </div>
+          <div class="sp-toolbar-btns">
+            <button
+              type="button"
+              id="btn-toggle-config"
+              class="sp-btn sp-btn-ghost"
+              aria-expanded="false"
+              aria-controls="config-panel"
+            >
+              参数配置
+            </button>
+            <button type="button" id="btn-clear-data" class="sp-btn sp-btn-danger-ghost">
+              清空数据
+            </button>
+          </div>
+        </div>
+
+        <section id="config-panel" class="sp-config-panel sp-hidden" aria-label="检测阈值参数配置">
+          <div class="sp-config-grid">
+            <label class="sp-field">
+              <span class="sp-field-label">突发窗口 (ms)</span>
+              <input type="number" id="cfg-burst-window" min="100" max="60000" step="100" value="2000" />
+            </label>
+            <label class="sp-field">
+              <span class="sp-field-label">突发重复阈值 (次)</span>
+              <input type="number" id="cfg-burst-threshold" min="2" max="50" step="1" value="2" />
+            </label>
+            <label class="sp-field">
+              <span class="sp-field-label">累计重复阈值 (次)</span>
+              <input type="number" id="cfg-dup-threshold" min="2" max="100" step="1" value="3" />
+            </label>
+            <label class="sp-field">
+              <span class="sp-field-label">N+1 风暴阈值 (不同参)</span>
+              <input type="number" id="cfg-storm-threshold" min="2" max="200" step="1" value="5" />
+            </label>
+          </div>
+          <div class="sp-config-footer">
+            <button type="button" id="btn-reset-config" class="sp-btn sp-btn-ghost">恢复默认</button>
+            <button type="button" id="btn-save-config" class="sp-btn sp-btn-primary">应用阈值</button>
+          </div>
+        </section>
+      </header>
+
+      <section id="unmonitored-banner" class="sp-unmonitored sp-hidden">
+        <p class="sp-unmonitored-title">当前域名尚未开启接口巡检</p>
+        <p class="sp-unmonitored-desc">
+          插件默认仅自动监控 <code>localhost</code>、<code>127.0.0.1</code> 及内网 IP。点击下方按钮即可将当前站点加入监控白名单。
+        </p>
+        <button type="button" id="btn-banner-enable" class="sp-btn sp-btn-primary">
+          立即监控当前域名
+        </button>
+      </section>
+
+      <main class="sp-main" id="main-workspace">
+        <section class="sp-section" aria-labelledby="routes-heading">
+          <div class="sp-section-header">
+            <h2 id="routes-heading" class="sp-section-title">页面路由导航（按访问时间倒序）</h2>
+            <span id="routes-count-label" class="sp-section-meta">0 个路由</span>
+          </div>
+          <ul id="route-list" class="sp-route-list"></ul>
+        </section>
+
+        <section id="route-detail-section" class="sp-section sp-detail-section sp-hidden" aria-labelledby="detail-route-title">
+          <div class="sp-detail-header">
+            <div class="sp-detail-route-wrap">
+              <span class="sp-detail-kicker">当前路由</span>
+              <h2 id="detail-route-title" class="sp-detail-route-code">/</h2>
+            </div>
+            <button type="button" id="btn-copy-route-ai" class="sp-btn sp-btn-ai" title="生成当前页面的完整 AI 修复诊断单">
+              复制页面诊断单
+            </button>
+          </div>
+
+          <div class="sp-tabs" role="tablist" aria-label="接口统计视图切换">
+            <button
+              type="button"
+              role="tab"
+              id="tab-anomalies"
+              data-tab="anomalies"
+              class="sp-tab is-active"
+              aria-selected="true"
+            >
+              仅看异常 <span id="tab-count-anomalies" class="sp-tab-num">0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-patterns"
+              data-tab="patterns"
+              class="sp-tab"
+              aria-selected="false"
+            >
+              按接口模板汇总 <span id="tab-count-patterns" class="sp-tab-num">0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-stream"
+              data-tab="stream"
+              class="sp-tab"
+              aria-selected="false"
+            >
+              完整请求流水 <span id="tab-count-stream" class="sp-tab-num">0</span>
+            </button>
+          </div>
+
+          <div id="detail-tab-content" class="sp-tab-content"></div>
+        </section>
+      </main>
+
+      <aside id="toast-bar" class="sp-toast sp-hidden" role="status" aria-live="polite">
+        <div class="sp-toast-row">
+          <span id="toast-message" class="sp-toast-msg">已复制 AI 修复诊断单到剪贴板</span>
+          <div class="sp-toast-actions">
+            <button type="button" id="btn-toggle-md-preview" class="sp-btn-link">预览 Markdown</button>
+            <button type="button" id="btn-close-toast" class="sp-btn-link" aria-label="关闭提示">关闭</button>
+          </div>
+        </div>
+        <pre id="toast-md-preview" class="sp-md-preview sp-hidden"></pre>
+      </aside>
+    </div>
+
+    <!-- Web 预览环境专用 MV3 API 仿真层：驱动真实的 background.js 与 sidepanel.js -->
+    <script>
+      (function () {
+        const msgListeners = [];
+        const tabUpdatedListeners = [];
+        const storageListeners = [];
+        const localStore = {};
+        const sessionStore = {};
+
+        let simulatedTab = {
+          id: 101,
+          active: true,
+          url: 'http://localhost:3000/orders'
+        };
+
+        function clone(v) {
+          return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+        }
+
+        function createStorageArea(areaName, store) {
+          return {
+            get: function (keys, cb) {
+              const out = {};
+              if (Array.isArray(keys)) {
+                keys.forEach(function (k) {
+                  if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = clone(store[k]);
+                });
+              } else if (typeof keys === 'string') {
+                if (Object.prototype.hasOwnProperty.call(store, keys)) out[keys] = clone(store[keys]);
+              } else {
+                Object.keys(store).forEach(function (k) {
+                  out[k] = clone(store[k]);
+                });
+              }
+              if (cb) setTimeout(function () { cb(out); }, 0);
+              return Promise.resolve(out);
+            },
+            set: function (items, cb) {
+              const changes = {};
+              Object.keys(items || {}).forEach(function (k) {
+                changes[k] = { oldValue: clone(store[k]), newValue: clone(items[k]) };
+                store[k] = clone(items[k]);
+              });
+              storageListeners.forEach(function (fn) {
+                try { fn(changes, areaName); } catch (_e) {}
+              });
+              if (areaName === 'local' && changes.domainOverrides) {
+                window.parent.postMessage({
+                  source: '__SANDBOX_BRIDGE_SYNC__',
+                  domainOverrides: store.domainOverrides || {}
+                }, '*');
+              }
+              if (cb) setTimeout(cb, 0);
+              return Promise.resolve();
+            }
+          };
+        }
+
+        window.chrome = {
+          sidePanel: {
+            setPanelBehavior: function () { return Promise.resolve(); }
+          },
+          storage: {
+            local: createStorageArea('local', localStore),
+            session: createStorageArea('session', sessionStore),
+            onChanged: {
+              addListener: function (fn) { storageListeners.push(fn); }
+            }
+          },
+          tabs: {
+            query: function (_q, cb) {
+              cb([clone(simulatedTab)]);
+            },
+            onRemoved: { addListener: function () {} },
+            onActivated: { addListener: function () {} },
+            onUpdated: {
+              addListener: function (fn) { tabUpdatedListeners.push(fn); }
+            }
+          },
+          runtime: {
+            id: 'sandbox-mv3-extension-id',
+            lastError: null,
+            onInstalled: { addListener: function () {} },
+            onStartup: { addListener: function () {} },
+            onMessage: {
+              addListener: function (fn) { msgListeners.push(fn); }
+            },
+            sendMessage: function (msg, cb) {
+              return new Promise(function (resolve) {
+                let handledAsync = false;
+                const respond = function (res) {
+                  if (typeof cb === 'function') cb(res);
+                  resolve(res);
+                };
+                for (let i = 0; i < msgListeners.length; i++) {
+                  const ret = msgListeners[i](msg, { tab: clone(simulatedTab) }, respond);
+                  if (ret === true) {
+                    handledAsync = true;
+                  }
+                }
+                if (!handledAsync) {
+                  respond(undefined);
+                }
+              });
+            }
+          }
+        };
+
+        window.addEventListener('message', function (event) {
+          const data = event.data;
+          if (!data || data.source !== '__SANDBOX_HOST_TO_PANEL__') return;
+
+          if (data.action === 'SET_SIMULATED_URL') {
+            simulatedTab.url = data.url;
+            tabUpdatedListeners.forEach(function (fn) {
+              fn(simulatedTab.id, { url: data.url, status: 'complete' }, clone(simulatedTab));
+            });
+            return;
+          }
+
+          if (data.action === 'BRIDGE_FORWARD') {
+            window.chrome.runtime.sendMessage({
+              type: 'AUDIT_INGEST',
+              tabId: simulatedTab.id,
+              hostname: data.hostname,
+              origin: data.origin,
+              eventType: data.eventType,
+              payload: data.payload
+            });
+          }
+        });
+
+        window.parent.postMessage({ source: '__SANDBOX_PANEL_READY__' }, '*');
+      })();
+    </script>
+    <script src="/chrome-extension/background.js"></script>
+    <script src="/chrome-extension/sidepanel.js"></script>
+  </body>
+</html>

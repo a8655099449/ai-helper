@@ -1,0 +1,6 @@
+{
+  "name": "API Health Audit MV3 Workbench",
+  "description": "前端接口调用健康度巡检 Chrome 浏览器插件（Manifest V3）：实时检测重复接口调用与 N+1 详情并发风暴，内置在线 SPA 仿真靶场、实时侧边栏预览与零构建扩展源码打包下载。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
