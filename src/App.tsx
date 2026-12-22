@@ -6,12 +6,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download } from 'lucide-react';
 import { EXTENSION_FILES } from './constants/extensionFiles';
-import { createZipArchive } from './utils/zipBuilder';
+import { buildDragDropExtensionZip } from './installer/packageBuilders';
+import { InstallerCenter } from './components/InstallerCenter';
 import { SimulationPlayground } from './components/SimulationPlayground';
 import { SourceCodeViewer } from './components/SourceCodeViewer';
 import { ArchitectureGuide } from './components/ArchitectureGuide';
 
-type WorkspaceView = 'playground' | 'source' | 'guide';
+type WorkspaceView = 'installer' | 'playground' | 'source' | 'guide';
 
 function isDefaultLocalHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
@@ -26,7 +27,7 @@ function isDefaultLocalHost(hostname: string): boolean {
 }
 
 export default function App() {
-  const [activeView, setActiveView] = useState<WorkspaceView>('playground');
+  const [activeView, setActiveView] = useState<WorkspaceView>('installer');
   const [filesMap, setFilesMap] = useState<Record<string, string>>({});
   const [currentRoute, setCurrentRoute] = useState<string>('/orders');
   const [simulatedHost, setSimulatedHost] = useState<string>('localhost');
@@ -66,6 +67,15 @@ export default function App() {
   // 2. 在当前页面挂载真实的 /chrome-extension/inject.js，并像 bridge.js 一样将消息桥接给右侧 Side Panel 沙箱
   useEffect(() => {
     const forwardToSidePanel = (eventType: string, payload: unknown) => {
+      if (
+        eventType === 'API_CALL' &&
+        payload &&
+        typeof payload === 'object' &&
+        'url' in payload &&
+        String((payload as { url: unknown }).url).includes('/api/installer/')
+      ) {
+        return;
+      }
       const host = simulatedHostRef.current;
       const overrides = domainOverridesRef.current;
       const isAllowed = Object.prototype.hasOwnProperty.call(overrides, host)
@@ -213,15 +223,15 @@ export default function App() {
 
   const handleDownloadZip = () => {
     const filesToPack = EXTENSION_FILES.map((f) => ({
-      name: `api-health-audit-ext/${f.filename}`,
+      name: f.filename,
       content: filesMap[f.filename] || ''
     }));
-    const zipBytes = createZipArchive(filesToPack);
+    const zipBytes = buildDragDropExtensionZip(filesToPack);
     const blob = new Blob([zipBytes], { type: 'application/zip' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'api-health-audit-mv3.zip';
+    link.download = 'api-health-audit-v1.0.0.zip';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -244,6 +254,17 @@ export default function App() {
         </a>
 
         <nav className="flex items-center gap-6 text-sm font-medium text-slate-400" aria-label="主工作区导航">
+          <button
+            type="button"
+            onClick={() => setActiveView('installer')}
+            className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+              activeView === 'installer'
+                ? 'border-sky-400 text-slate-100'
+                : 'border-transparent hover:text-slate-200'
+            }`}
+          >
+            一键安装中心
+          </button>
           <button
             type="button"
             onClick={() => setActiveView('playground')}
@@ -275,7 +296,7 @@ export default function App() {
                 : 'border-transparent hover:text-slate-200'
             }`}
           >
-            安装与架构说明
+            架构说明
           </button>
         </nav>
 
@@ -286,15 +307,18 @@ export default function App() {
             className="inline-flex items-center gap-2 rounded-md bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>下载扩展 ZIP 包</span>
+            <span>下载免解压安装包</span>
           </button>
         </div>
       </header>
 
-      {/* 主体双栏工作台：左侧业务靶场/源码检视 + 右侧真实运行的 Chrome Side Panel */}
+      {/* 主体双栏工作台：左侧安装中心/业务靶场/源码检视 + 右侧真实运行的 Chrome Side Panel */}
       <div className="flex-1 grid grid-cols-1 xl:grid-cols-[1fr_420px] min-h-0">
         <main className="overflow-y-auto p-6">
           <div className="mx-auto max-w-5xl">
+            {activeView === 'installer' && (
+              <InstallerCenter onDownloadDragDropZip={handleDownloadZip} />
+            )}
             {activeView === 'playground' && (
               <SimulationPlayground
                 currentRoute={currentRoute}
