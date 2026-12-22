@@ -75,10 +75,7 @@ export function buildCrx3Binary(params: {
   const crxIdBytes = publicKeySha256.slice(0, 16);
   const extensionId = computeChromeExtensionId(publicKeySha256);
 
-  // SignedData { bytes crx_id = 1; }
   const signedHeaderData = encodeLengthDelimitedField(1, crxIdBytes);
-
-  // 待签名原文: "CRX3 SignedData\x00" + uint32_le(signedHeaderData.length) + signedHeaderData + zipBytes
   const prefix = new TextEncoder().encode('CRX3 SignedData\x00');
   const signedHeaderLenBuf = new Uint8Array(4);
   new DataView(signedHeaderLenBuf.buffer).setUint32(0, signedHeaderData.length, true);
@@ -86,23 +83,20 @@ export function buildCrx3Binary(params: {
   const toSign = concatBytes([prefix, signedHeaderLenBuf, signedHeaderData, zipBytes]);
   const signature = signRsaSha256(toSign);
 
-  // AsymmetricKeyProof { bytes public_key = 1; bytes signature = 2; }
   const proofMsg = concatBytes([
     encodeLengthDelimitedField(1, publicKeySpkiDer),
     encodeLengthDelimitedField(2, signature)
   ]);
 
-  // CrxFileHeader { repeated AsymmetricKeyProof sha256_with_rsa = 2; bytes signed_header_data = 10000; }
   const crxFileHeader = concatBytes([
     encodeLengthDelimitedField(2, proofMsg),
     encodeLengthDelimitedField(10000, signedHeaderData)
   ]);
 
-  // CRX3 头部: Magic "Cr24" (4B) + Version 3 (4B LE) + HeaderSize (4B LE) + CrxFileHeader + ZIP
   const preamble = new Uint8Array(12);
   preamble.set([0x43, 0x72, 0x32, 0x34], 0); // "Cr24"
   const pv = new DataView(preamble.buffer);
-  pv.setUint32(4, 3, true); // CRX3 version = 3
+  pv.setUint32(4, 3, true);
   pv.setUint32(8, crxFileHeader.length, true);
 
   return {
@@ -111,21 +105,23 @@ export function buildCrx3Binary(params: {
   };
 }
 
-function toBase64Utf8(content: string): string {
-  const bytes = new TextEncoder().encode(content);
+function toBase64Payload(content: string | Uint8Array): string {
+  const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes).toString('base64');
   }
   let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
   }
   return btoa(binary);
 }
 
 /**
  * 构建 macOS / Linux 单文件自释放一键安装脚本 (.command / .sh)
- * 自动释放全部 7 个扩展源码至 ~/.api-health-audit-ext，复制路径到剪贴板并打开 chrome://extensions
+ * 自动释放全部源码与高分 PNG 图标至 ~/.api-health-audit-ext
  */
 export function buildUnixOneClickScript(files: ZipInputFile[]): string {
   const lines: string[] = [
@@ -147,7 +143,7 @@ export function buildUnixOneClickScript(files: ZipInputFile[]): string {
 
   for (const f of files) {
     const cleanName = f.name.replace(/^[^/]+\//, '');
-    const b64 = toBase64Utf8(f.content);
+    const b64 = toBase64Payload(f.content);
     lines.push(`cat << 'EOF_B64' | decode_b64 > "$TARGET_DIR/${cleanName}"`);
     lines.push(b64);
     lines.push('EOF_B64');
@@ -164,7 +160,6 @@ export function buildUnixOneClickScript(files: ZipInputFile[]): string {
     '  exit 0',
     'fi',
     '',
-    '# 自动将安装目录路径复制到系统剪贴板',
     'if command -v pbcopy >/dev/null 2>&1; then',
     '  printf "%s" "$TARGET_DIR" | pbcopy',
     '  echo " -> 安装路径已自动复制到剪贴板 (Cmd+V 可直接粘贴)"',
@@ -194,7 +189,7 @@ export function buildUnixOneClickScript(files: ZipInputFile[]): string {
 export function buildPowerShellInstaller(files: ZipInputFile[]): string {
   const entries = files.map((f) => ({
     name: f.name.replace(/^[^/]+\//, ''),
-    b64: toBase64Utf8(f.content)
+    b64: toBase64Payload(f.content)
   }));
 
   const psLines: string[] = [
@@ -230,7 +225,6 @@ export function buildPowerShellInstaller(files: ZipInputFile[]): string {
 
 /**
  * 构建 Windows 双击即用批处理单文件安装包 (.bat)
- * 采用自读取尾部 PowerShell 载荷方案，彻底突破 cmd.exe 单行 8191 字符长度限制
  */
 export function buildWindowsBatInstaller(files: ZipInputFile[]): string {
   const psScript = buildPowerShellInstaller(files);
@@ -238,7 +232,7 @@ export function buildWindowsBatInstaller(files: ZipInputFile[]): string {
     '@echo off',
     'chcp 65001 >nul',
     'title 前端接口健康度巡检 Chrome 插件 - 一键安装程序',
-    'echo 正在自动部署扩展文件至本地应用目录，请稍候...',
+    'echo 正在自动部署扩展文件与图标资源至本地应用目录，请稍候...',
     'powershell -NoProfile -ExecutionPolicy Bypass -Command "$raw = [System.IO.File]::ReadAllText(\'%~f0\', [System.Text.Encoding]::UTF8); $idx = $raw.LastIndexOf(\'#__PS_PAYLOAD_BEGIN__\'); Invoke-Expression $raw.Substring($idx)"',
     'echo.',
     'pause',

@@ -10,55 +10,78 @@
     <div class="sp-shell">
       <header class="sp-topbar">
         <div class="sp-domain-row">
-          <div class="sp-domain-info">
-            <span id="status-indicator" class="sp-status-dot" aria-hidden="true"></span>
-            <span id="current-hostname" class="sp-hostname" title="当前标签页域名">正在连接标签页...</span>
-            <span id="monitor-mode-text" class="sp-mode-tag">检测中</span>
+          <div class="sp-brand-domain">
+            <img
+              id="brand-status-icon"
+              src="/chrome-extension/icon-32.png"
+              alt="插件监听状态图标"
+              class="sp-brand-icon"
+              width="20"
+              height="20"
+            />
+            <div class="sp-domain-text">
+              <span id="current-hostname" class="sp-hostname" title="当前标签页域名">正在连接...</span>
+              <span id="monitor-mode-text" class="sp-mode-tag">检测中</span>
+            </div>
           </div>
+
           <div class="sp-domain-actions">
             <button
               type="button"
               id="btn-whitelist-domain"
-              class="sp-btn sp-btn-primary sp-hidden"
+              class="sp-btn sp-btn-primary sp-btn-xs sp-hidden"
               title="将当前域名加入监控白名单"
             >
-              监控当前域名
+              开启监听
             </button>
             <label class="sp-switch" title="开启或暂停当前域名接口巡检">
               <input type="checkbox" id="toggle-domain-monitor" aria-label="当前站点监控开关" />
               <span class="sp-switch-track"></span>
             </label>
-          </div>
-        </div>
-
-        <div class="sp-toolbar-row">
-          <div class="sp-global-metrics" id="global-summary-bar">
-            <span>总请求 <strong id="sum-requests">0</strong></span>
-            <span class="sp-sep">·</span>
-            <span class="sp-metric-dup">重复 <strong id="sum-duplicates">0</strong></span>
-            <span class="sp-sep">·</span>
-            <span class="sp-metric-storm">N+1 <strong id="sum-storms">0</strong></span>
-          </div>
-          <div class="sp-toolbar-btns">
             <button
               type="button"
               id="btn-toggle-config"
-              class="sp-btn sp-btn-ghost"
+              class="sp-icon-btn"
               aria-expanded="false"
               aria-controls="config-panel"
+              title="调整异常判定阈值"
             >
-              参数配置
+              阈值
             </button>
-            <button type="button" id="btn-clear-data" class="sp-btn sp-btn-danger-ghost">
-              清空数据
+            <button
+              type="button"
+              id="btn-clear-data"
+              class="sp-icon-btn sp-icon-btn-danger"
+              title="清空当前标签页已采集记录"
+            >
+              清空
             </button>
           </div>
+        </div>
+
+        <div id="health-banner" class="sp-health-banner is-healthy">
+          <div class="sp-health-info">
+            <span id="health-badge-pill" class="sp-health-count">0</span>
+            <div class="sp-health-copy">
+              <strong id="health-headline" class="sp-health-title">当前接口调用健康</strong>
+              <span id="health-subline" class="sp-health-sub">累计 0 次请求</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            id="btn-copy-all-anomalies"
+            class="sp-btn sp-btn-copy-all"
+            disabled
+            title="一键复制当前站点所有未忽略异常的 Markdown AI 修复诊断单"
+          >
+            <span id="copy-all-btn-text">一键复制全部</span>
+          </button>
         </div>
 
         <section id="config-panel" class="sp-config-panel sp-hidden" aria-label="检测阈值参数配置">
           <div class="sp-config-grid">
             <label class="sp-field">
-              <span class="sp-field-label">突发窗口 (ms)</span>
+              <span class="sp-field-label">突发时间窗 (ms)</span>
               <input type="number" id="cfg-burst-window" min="100" max="60000" step="100" value="2000" />
             </label>
             <label class="sp-field">
@@ -76,41 +99,51 @@
           </div>
           <div class="sp-config-footer">
             <button type="button" id="btn-reset-config" class="sp-btn sp-btn-ghost">恢复默认</button>
-            <button type="button" id="btn-save-config" class="sp-btn sp-btn-primary">应用阈值</button>
+            <button type="button" id="btn-save-config" class="sp-btn sp-btn-primary">保存并重新计算</button>
           </div>
         </section>
       </header>
 
       <section id="unmonitored-banner" class="sp-unmonitored sp-hidden">
-        <p class="sp-unmonitored-title">当前域名尚未开启接口巡检</p>
+        <p class="sp-unmonitored-title">当前域名处于未监听状态（图标已置灰）</p>
         <p class="sp-unmonitored-desc">
-          插件默认仅自动监控 <code>localhost</code>、<code>127.0.0.1</code> 及内网 IP。点击下方按钮即可将当前站点加入监控白名单。
+          插件默认自动监听 <code>localhost</code>、<code>127.0.0.1</code> 及内网开发环境。点击下方按钮即可将该域名加入监听白名单。
         </p>
         <button type="button" id="btn-banner-enable" class="sp-btn sp-btn-primary">
-          立即监控当前域名
+          立即监听当前域名
         </button>
       </section>
 
       <main class="sp-main" id="main-workspace">
-        <section class="sp-section" aria-labelledby="routes-heading">
-          <div class="sp-section-header">
-            <h2 id="routes-heading" class="sp-section-title">页面路由导航（按访问时间倒序）</h2>
-            <span id="routes-count-label" class="sp-section-meta">0 个路由</span>
+        <section class="sp-pages-box" aria-labelledby="routes-heading">
+          <div class="sp-pages-header">
+            <div class="sp-pages-title-group">
+              <h2 id="routes-heading" class="sp-section-title">按页面筛选</h2>
+              <span id="routes-count-label" class="sp-section-meta">0 个页面</span>
+            </div>
+            <div class="sp-pages-actions">
+              <button
+                type="button"
+                id="btn-copy-route-ai"
+                class="sp-link-btn sp-hidden"
+                title="仅复制当前选中页面的 AI 诊断单"
+              >
+                复制本页诊断
+              </button>
+              <button
+                type="button"
+                id="btn-toggle-pages-collapse"
+                class="sp-link-btn sp-hidden"
+                aria-expanded="true"
+              >
+                收起页面列表
+              </button>
+            </div>
           </div>
-          <ul id="route-list" class="sp-route-list"></ul>
+          <ul id="route-list" class="sp-page-list"></ul>
         </section>
 
-        <section id="route-detail-section" class="sp-section sp-detail-section sp-hidden" aria-labelledby="detail-route-title">
-          <div class="sp-detail-header">
-            <div class="sp-detail-route-wrap">
-              <span class="sp-detail-kicker">当前路由</span>
-              <h2 id="detail-route-title" class="sp-detail-route-code">/</h2>
-            </div>
-            <button type="button" id="btn-copy-route-ai" class="sp-btn sp-btn-ai" title="生成当前页面的完整 AI 修复诊断单">
-              复制页面诊断单
-            </button>
-          </div>
-
+        <section id="route-detail-section" class="sp-workspace-body" aria-label="接口巡检详情列表">
           <div class="sp-tabs" role="tablist" aria-label="接口统计视图切换">
             <button
               type="button"
@@ -120,7 +153,17 @@
               class="sp-tab is-active"
               aria-selected="true"
             >
-              仅看异常 <span id="tab-count-anomalies" class="sp-tab-num">0</span>
+              异常告警 <span id="tab-count-anomalies" class="sp-tab-num is-alert">0</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-ignored"
+              data-tab="ignored"
+              class="sp-tab"
+              aria-selected="false"
+            >
+              已忽略 <span id="tab-count-ignored" class="sp-tab-num">0</span>
             </button>
             <button
               type="button"
@@ -130,7 +173,7 @@
               class="sp-tab"
               aria-selected="false"
             >
-              按接口模板汇总 <span id="tab-count-patterns" class="sp-tab-num">0</span>
+              接口汇总 <span id="tab-count-patterns" class="sp-tab-num">0</span>
             </button>
             <button
               type="button"
@@ -140,7 +183,7 @@
               class="sp-tab"
               aria-selected="false"
             >
-              完整请求流水 <span id="tab-count-stream" class="sp-tab-num">0</span>
+              请求流水 <span id="tab-count-stream" class="sp-tab-num">0</span>
             </button>
           </div>
 
@@ -150,7 +193,7 @@
 
       <aside id="toast-bar" class="sp-toast sp-hidden" role="status" aria-live="polite">
         <div class="sp-toast-row">
-          <span id="toast-message" class="sp-toast-msg">已复制 AI 修复诊断单到剪贴板</span>
+          <span id="toast-message" class="sp-toast-msg">已复制 AI 修复诊断单</span>
           <div class="sp-toast-actions">
             <button type="button" id="btn-toggle-md-preview" class="sp-btn-link">预览 Markdown</button>
             <button type="button" id="btn-close-toast" class="sp-btn-link" aria-label="关闭提示">关闭</button>
@@ -160,7 +203,6 @@
       </aside>
     </div>
 
-    <!-- Web 预览环境专用 MV3 API 仿真层：驱动真实的 background.js 与 sidepanel.js -->
     <script>
       (function () {
         const msgListeners = [];
@@ -174,6 +216,23 @@
           active: true,
           url: 'http://localhost:3000/orders'
         };
+
+        const actionUiState = {
+          isActiveIcon: true,
+          badgeText: '',
+          badgeBgColor: '#E11D48',
+          title: '前端接口健康度巡检'
+        };
+
+        function emitActionUiToHost() {
+          window.parent.postMessage(
+            {
+              source: '__SANDBOX_ACTION_UI__',
+              actionState: Object.assign({}, actionUiState)
+            },
+            '*'
+          );
+        }
 
         function clone(v) {
           return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
@@ -219,6 +278,37 @@
         }
 
         window.chrome = {
+          action: {
+            setIcon: function (details, cb) {
+              const p = details && details.path;
+              const samplePath = typeof p === 'string' ? p : (p && (p[32] || p['32'] || p[16])) || '';
+              actionUiState.isActiveIcon = !String(samplePath).includes('inactive');
+              emitActionUiToHost();
+              if (cb) cb();
+            },
+            setBadgeText: function (details, cb) {
+              actionUiState.badgeText = (details && details.text) || '';
+              emitActionUiToHost();
+              if (cb) cb();
+            },
+            setBadgeBackgroundColor: function (details, cb) {
+              if (details && details.color) {
+                actionUiState.badgeBgColor = details.color;
+                emitActionUiToHost();
+              }
+              if (cb) cb();
+            },
+            setBadgeTextColor: function (_details, cb) {
+              if (cb) cb();
+            },
+            setTitle: function (details, cb) {
+              if (details && details.title) {
+                actionUiState.title = details.title;
+                emitActionUiToHost();
+              }
+              if (cb) cb();
+            }
+          },
           sidePanel: {
             setPanelBehavior: function () { return Promise.resolve(); }
           },
@@ -233,6 +323,9 @@
             query: function (_q, cb) {
               cb([clone(simulatedTab)]);
             },
+            get: function (_id, cb) {
+              cb(clone(simulatedTab));
+            },
             onRemoved: { addListener: function () {} },
             onActivated: { addListener: function () {} },
             onUpdated: {
@@ -242,6 +335,9 @@
           runtime: {
             id: 'sandbox-mv3-extension-id',
             lastError: null,
+            getURL: function (file) {
+              return '/chrome-extension/' + String(file || '').replace(/^\//, '');
+            },
             onInstalled: { addListener: function () {} },
             onStartup: { addListener: function () {} },
             onMessage: {
@@ -292,10 +388,17 @@
           }
         });
 
-        window.parent.postMessage({ source: '__SANDBOX_PANEL_READY__' }, '*');
+        window.__notifySandboxReady = function () {
+          window.parent.postMessage({ source: '__SANDBOX_PANEL_READY__' }, '*');
+        };
       })();
     </script>
     <script src="/chrome-extension/background.js"></script>
     <script src="/chrome-extension/sidepanel.js"></script>
+    <script>
+      if (typeof window.__notifySandboxReady === 'function') {
+        window.__notifySandboxReady();
+      }
+    </script>
   </body>
 </html>

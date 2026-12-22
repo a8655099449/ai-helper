@@ -1,10 +1,10 @@
 /**
  * 零依赖标准 PKZIP 打包工具（Store 模式 + 标准 CRC32）
- * 用于在浏览器端将 7 个原生 MV3 扩展源码文件一键打包为可直接解压加载的 .zip 文件
+ * 支持 UTF-8 文本源码与二进制 PNG 图标资源混合打包
  */
 export interface ZipInputFile {
   name: string;
-  content: string;
+  content: string | Uint8Array;
 }
 
 const CRC32_TABLE = (() => {
@@ -35,7 +35,8 @@ export function createZipArchive(files: ZipInputFile[]): Uint8Array<ArrayBuffer>
 
   for (const file of files) {
     const nameBytes = encoder.encode(file.name);
-    const dataBytes = encoder.encode(file.content);
+    const dataBytes =
+      typeof file.content === 'string' ? encoder.encode(file.content) : file.content;
     const checksum = crc32(dataBytes);
 
     // Local File Header (30 bytes + filename)

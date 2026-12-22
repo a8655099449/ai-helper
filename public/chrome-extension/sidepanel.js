@@ -1,8 +1,15 @@
 /**
- * sidepanel.js — Chrome Side Panel 交互控制器与「AI 修复诊断单」Markdown 生成器
+ * sidepanel.js — Chrome Side Panel 交互控制器
+ * 核心升级：
+ * 1. 支持「全部页面汇总」与「按单个页面（页面标题 Title + 路由 Route）」无缝筛选，告别上下割裂操作
+ * 2. 每条异常卡片直出业务页面 Title 与 Route，一眼定位故障页面
+ * 3. 支持按条【忽略】异常（忽略后立即停止报警、消除红点角标、移入「已忽略」页签），并支持随时【取消忽略】
+ * 4. 顶部联动插件激活态/未激活态图标，支持一键复制全站未忽略异常 AI 修复诊断单
  */
 (function () {
   'use strict';
+
+  const ALL_PAGES_KEY = '__ALL_PAGES__';
 
   const state = {
     activeTabId: null,
@@ -17,24 +24,27 @@
       stormThreshold: 5
     },
     report: null,
-    selectedRoute: null,
-    activeDetailTab: 'anomalies', // 'anomalies' | 'patterns' | 'stream'
+    selectedRoute: ALL_PAGES_KEY, // '__ALL_PAGES__' 或具体 route
+    pagesCollapsed: false,
+    activeDetailTab: 'anomalies', // 'anomalies' | 'ignored' | 'patterns' | 'stream'
     expandedIds: new Set(),
     lastCopiedMarkdown: ''
   };
 
-  // DOM 引用
   const els = {
-    statusDot: document.getElementById('status-indicator'),
+    brandStatusIcon: document.getElementById('brand-status-icon'),
     hostname: document.getElementById('current-hostname'),
     modeText: document.getElementById('monitor-mode-text'),
     btnWhitelist: document.getElementById('btn-whitelist-domain'),
     toggleMonitor: document.getElementById('toggle-domain-monitor'),
-    sumRequests: document.getElementById('sum-requests'),
-    sumDuplicates: document.getElementById('sum-duplicates'),
-    sumStorms: document.getElementById('sum-storms'),
     btnToggleConfig: document.getElementById('btn-toggle-config'),
     btnClearData: document.getElementById('btn-clear-data'),
+    healthBanner: document.getElementById('health-banner'),
+    healthBadgePill: document.getElementById('health-badge-pill'),
+    healthHeadline: document.getElementById('health-headline'),
+    healthSubline: document.getElementById('health-subline'),
+    btnCopyAllAnomalies: document.getElementById('btn-copy-all-anomalies'),
+    copyAllBtnText: document.getElementById('copy-all-btn-text'),
     configPanel: document.getElementById('config-panel'),
     cfgBurstWindow: document.getElementById('cfg-burst-window'),
     cfgBurstThreshold: document.getElementById('cfg-burst-threshold'),
@@ -46,14 +56,16 @@
     btnBannerEnable: document.getElementById('btn-banner-enable'),
     mainWorkspace: document.getElementById('main-workspace'),
     routesCountLabel: document.getElementById('routes-count-label'),
+    btnCopyRouteAi: document.getElementById('btn-copy-route-ai'),
+    btnTogglePagesCollapse: document.getElementById('btn-toggle-pages-collapse'),
     routeList: document.getElementById('route-list'),
     routeDetailSection: document.getElementById('route-detail-section'),
-    detailRouteTitle: document.getElementById('detail-route-title'),
-    btnCopyRouteAi: document.getElementById('btn-copy-route-ai'),
     tabAnomalies: document.getElementById('tab-anomalies'),
+    tabIgnored: document.getElementById('tab-ignored'),
     tabPatterns: document.getElementById('tab-patterns'),
     tabStream: document.getElementById('tab-stream'),
     tabCountAnomalies: document.getElementById('tab-count-anomalies'),
+    tabCountIgnored: document.getElementById('tab-count-ignored'),
     tabCountPatterns: document.getElementById('tab-count-patterns'),
     tabCountStream: document.getElementById('tab-count-stream'),
     detailTabContent: document.getElementById('detail-tab-content'),
@@ -81,6 +93,22 @@
       return String(n).padStart(2, '0');
     };
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function formatPageTitle(pageTitle, route) {
+    const clean = pageTitle ? String(pageTitle).trim() : '';
+    if (clean) return clean;
+    if (!route || route === '/') return '首页 (/)';
+    return route;
+  }
+
+  function resolveIconUrl(filename) {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getURL) {
+        return chrome.runtime.getURL(filename);
+      }
+    } catch (_e) {}
+    return filename;
   }
 
   function parseHostFromUrl(rawUrl) {
@@ -130,7 +158,7 @@
   async function refreshPanelData() {
     const tab = await resolveActiveTab();
     if (!tab || typeof tab.id !== 'number') {
-      els.hostname.textContent = '未检测到活动网页标签';
+      els.hostname.textContent = '未检测到网页标签';
       els.modeText.textContent = '不可用';
       return;
     }
@@ -142,7 +170,7 @@
     state.activeOrigin = parsed.origin;
 
     if (tabChanged) {
-      state.selectedRoute = null;
+      state.selectedRoute = ALL_PAGES_KEY;
       state.expandedIds.clear();
     }
 
@@ -164,7 +192,7 @@
     }
 
     syncConfigInputs();
-    ensureSelectedRoute();
+    ensureSelectedRouteValid();
     renderAll();
   }
 
@@ -175,218 +203,445 @@
     els.cfgStormThreshold.value = state.config.stormThreshold;
   }
 
-  function ensureSelectedRoute() {
+  function ensureSelectedRouteValid() {
+    if (state.selectedRoute === ALL_PAGES_KEY) return;
     const routes = (state.report && state.report.routes) || [];
-    if (routes.length === 0) {
-      state.selectedRoute = null;
-      return;
-    }
     const exists = routes.some(function (r) {
       return r.route === state.selectedRoute;
     });
     if (!exists) {
-      state.selectedRoute = routes[0].route;
+      state.selectedRoute = ALL_PAGES_KEY;
     }
+  }
+
+  function getFilteredData() {
+    const routes = (state.report && state.report.routes) || [];
+    const savedIgnoredRules = (state.report && state.report.savedIgnoredRules) || [];
+
+    if (state.selectedRoute !== ALL_PAGES_KEY) {
+      const target = routes.find(function (r) {
+        return r.route === state.selectedRoute;
+      });
+      if (!target) {
+        return {
+          isAllPages: false,
+          routeObj: null,
+          anomalies: [],
+          ignoredAnomalies: [],
+          patterns: [],
+          stream: []
+        };
+      }
+      // 合并当前路由实时命中的已忽略异常 + 已持久化但本次尚未重复触发的同路由忽略规则
+      const liveIgnored = (target.ignoredAnomalies || []).slice();
+      const liveKeys = new Set(
+        liveIgnored.map(function (x) {
+          return x.ignoreKey;
+        })
+      );
+      savedIgnoredRules.forEach(function (rule) {
+        if (rule && rule.route === target.route && !liveKeys.has(rule.ignoreKey)) {
+          liveIgnored.push(rule);
+        }
+      });
+
+      return {
+        isAllPages: false,
+        routeObj: target,
+        anomalies: target.anomalies || [],
+        ignoredAnomalies: liveIgnored,
+        patterns: target.patterns || [],
+        stream: target.stream || []
+      };
+    }
+
+    // 全部页面聚合视图
+    const allAnomalies = [];
+    const allIgnored = [];
+    const seenIgnoreKeys = new Set();
+    const allPatterns = [];
+    const allStream = [];
+
+    for (let i = 0; i < routes.length; i++) {
+      const r = routes[i];
+      (r.anomalies || []).forEach(function (a) {
+        allAnomalies.push(a);
+      });
+      (r.ignoredAnomalies || []).forEach(function (ig) {
+        seenIgnoreKeys.add(ig.ignoreKey);
+        allIgnored.push(ig);
+      });
+      (r.patterns || []).forEach(function (p) {
+        allPatterns.push(p);
+      });
+      (r.stream || []).forEach(function (s) {
+        allStream.push(s);
+      });
+    }
+
+    savedIgnoredRules.forEach(function (rule) {
+      if (rule && rule.ignoreKey && !seenIgnoreKeys.has(rule.ignoreKey)) {
+        allIgnored.push(rule);
+      }
+    });
+
+    allPatterns.sort(function (a, b) {
+      return b.totalCalls - a.totalCalls;
+    });
+    allStream.sort(function (a, b) {
+      return b.timestamp - a.timestamp;
+    });
+
+    return {
+      isAllPages: true,
+      routeObj: null,
+      anomalies: allAnomalies,
+      ignoredAnomalies: allIgnored,
+      patterns: allPatterns,
+      stream: allStream
+    };
+  }
+
+  function findAnomalyById(anomalyId) {
+    const routes = (state.report && state.report.routes) || [];
+    for (let i = 0; i < routes.length; i++) {
+      const r = routes[i];
+      const list = r.anomalies || [];
+      for (let j = 0; j < list.length; j++) {
+        if (list[j].id === anomalyId) {
+          return { routeObj: r, anomaly: list[j] };
+        }
+      }
+    }
+    return null;
   }
 
   // ==================== 渲染逻辑 ====================
   function renderAll() {
-    renderHeaderAndBanner();
-    renderRouteList();
-    renderSelectedRouteDetails();
+    renderHeaderAndHealthBanner();
+    renderPageFilterList();
+    renderWorkspaceTabsAndContent();
   }
 
-  function renderHeaderAndBanner() {
+  function renderHeaderAndHealthBanner() {
     const host = state.activeHostname;
+    const isActiveVisual = Boolean(host && state.isMonitored);
+
+    if (els.brandStatusIcon) {
+      els.brandStatusIcon.src = resolveIconUrl(
+        isActiveVisual ? 'icon-32.png' : 'icon-inactive-32.png'
+      );
+    }
+
     if (!host) {
-      els.hostname.textContent = '系统页面 (不支持注入)';
-      els.modeText.textContent = '已跳过';
-      els.statusDot.classList.remove('is-active');
+      els.hostname.textContent = '系统页面 (不注入)';
+      els.modeText.textContent = '未激活';
+      els.modeText.classList.remove('is-active');
       els.toggleMonitor.checked = false;
       els.toggleMonitor.disabled = true;
       els.btnWhitelist.classList.add('sp-hidden');
       els.unmonitoredBanner.classList.add('sp-hidden');
+      els.mainWorkspace.classList.remove('sp-hidden');
     } else {
       els.hostname.textContent = host;
       els.toggleMonitor.disabled = false;
       els.toggleMonitor.checked = state.isMonitored;
 
       if (state.isMonitored) {
-        els.statusDot.classList.add('is-active');
-        els.modeText.textContent = state.isDefaultLocal ? '本地默认开启' : '白名单监控中';
+        els.modeText.textContent = state.isDefaultLocal ? '本地自动监听' : '白名单监听中';
+        els.modeText.classList.add('is-active');
         els.btnWhitelist.classList.add('sp-hidden');
         els.unmonitoredBanner.classList.add('sp-hidden');
+        els.mainWorkspace.classList.remove('sp-hidden');
       } else {
-        els.statusDot.classList.remove('is-active');
-        els.modeText.textContent = '未开启监控';
+        els.modeText.textContent = '未监听';
+        els.modeText.classList.remove('is-active');
         els.btnWhitelist.classList.remove('sp-hidden');
         els.unmonitoredBanner.classList.remove('sp-hidden');
+        els.mainWorkspace.classList.add('sp-hidden');
       }
     }
 
     const summary = (state.report && state.report.summary) || {
+      totalRoutes: 0,
       totalRequests: 0,
       totalDuplicates: 0,
-      totalStorms: 0
+      totalStorms: 0,
+      totalActiveAnomalies: 0,
+      totalIgnoredAnomalies: 0
     };
-    els.sumRequests.textContent = String(summary.totalRequests);
-    els.sumDuplicates.textContent = String(summary.totalDuplicates);
-    els.sumStorms.textContent = String(summary.totalStorms);
+
+    const activeCount = summary.totalActiveAnomalies || 0;
+    const ignoredCount = summary.totalIgnoredAnomalies || 0;
+
+    els.healthBadgePill.textContent = String(activeCount);
+    if (activeCount > 0) {
+      els.healthBanner.classList.add('has-alerts');
+      els.healthBanner.classList.remove('is-healthy');
+      els.healthHeadline.textContent = '检出 ' + activeCount + ' 项待处理接口异常';
+      els.healthSubline.textContent =
+        '重复调用 ' +
+        summary.totalDuplicates +
+        ' · N+1 风暴 ' +
+        summary.totalStorms +
+        (ignoredCount > 0 ? ' · 已忽略 ' + ignoredCount : '');
+      els.btnCopyAllAnomalies.disabled = false;
+      els.copyAllBtnText.textContent = '一键复制全部 (' + activeCount + ')';
+    } else {
+      els.healthBanner.classList.remove('has-alerts');
+      els.healthBanner.classList.add('is-healthy');
+      els.healthHeadline.textContent = state.isMonitored ? '当前接口调用健康' : '当前站点暂停监听';
+      els.healthSubline.textContent =
+        '累计 ' +
+        summary.totalRequests +
+        ' 次请求' +
+        (ignoredCount > 0 ? ' · 已忽略 ' + ignoredCount + ' 项异常' : '');
+      els.btnCopyAllAnomalies.disabled = true;
+      els.copyAllBtnText.textContent = '暂无待处理异常';
+    }
   }
 
-  function renderRouteList() {
+  function renderPageFilterList() {
     const routes = (state.report && state.report.routes) || [];
-    els.routesCountLabel.textContent = routes.length + ' 个路由';
+    const summary = (state.report && state.report.summary) || {
+      totalRequests: 0,
+      totalActiveAnomalies: 0,
+      totalIgnoredAnomalies: 0
+    };
+
+    els.routesCountLabel.textContent = routes.length + ' 个页面';
+
+    if (state.selectedRoute !== ALL_PAGES_KEY && routes.length > 0) {
+      els.btnCopyRouteAi.classList.remove('sp-hidden');
+    } else {
+      els.btnCopyRouteAi.classList.add('sp-hidden');
+    }
+
+    if (routes.length > 2) {
+      els.btnTogglePagesCollapse.classList.remove('sp-hidden');
+      els.btnTogglePagesCollapse.textContent = state.pagesCollapsed
+        ? '展开页面 (' + routes.length + ')'
+        : '收起页面列表';
+      els.btnTogglePagesCollapse.setAttribute(
+        'aria-expanded',
+        state.pagesCollapsed ? 'false' : 'true'
+      );
+    } else {
+      els.btnTogglePagesCollapse.classList.add('sp-hidden');
+      state.pagesCollapsed = false;
+    }
 
     if (routes.length === 0) {
       els.routeList.innerHTML =
         '<li class="sp-empty">' +
-        '<p class="sp-empty-title">暂无采集到的接口记录</p>' +
-        '<p>在目标页面执行交互或刷新页面后，接口统计将按路由实时归类展示。</p>' +
+        '<p class="sp-empty-title">等待捕获页面请求</p>' +
+        '<p>在网页中执行点击或切换菜单后，这里将按「页面标题 + 路由」实时归类接口健康度。</p>' +
         '</li>';
       return;
     }
 
-    const html = routes
-      .map(function (r) {
-        const isSelected = r.route === state.selectedRoute;
-        const dupClass = r.duplicateCount > 0 ? 'sp-stat-alert-red' : '';
-        const stormClass = r.stormCount > 0 ? 'sp-stat-alert-red' : '';
-        const healthHint =
-          r.duplicateCount === 0 && r.stormCount === 0
-            ? '<span class="sp-stat-clean">健康</span>'
-            : '';
+    const itemsHtml = [];
 
-        return (
-          '<li><button type="button" class="sp-route-item ' +
+    // 第一项：「全部页面汇总」（默认选中，直接看全站所有页面的错误）
+    const isAllSelected = state.selectedRoute === ALL_PAGES_KEY;
+    const allRightBadge =
+      summary.totalActiveAnomalies > 0
+        ? '<span class="sp-pill-alert">' + summary.totalActiveAnomalies + ' 异常</span>'
+        : summary.totalIgnoredAnomalies > 0
+          ? '<span class="sp-pill-muted">已忽略 ' + summary.totalIgnoredAnomalies + '</span>'
+          : '<span class="sp-pill-ok">健康</span>';
+
+    itemsHtml.push(
+      '<li>' +
+        '<button type="button" class="sp-page-item ' +
+        (isAllSelected ? 'is-selected' : '') +
+        '" data-route="' +
+        ALL_PAGES_KEY +
+        '">' +
+        '<div class="sp-page-main">' +
+        '<div class="sp-page-title-row">' +
+        '<span class="sp-page-title">全部已访问页面汇总</span>' +
+        '</div>' +
+        '<div class="sp-page-route-sub">跨 ' +
+        routes.length +
+        ' 个页面 · 共 ' +
+        summary.totalRequests +
+        ' 次接口请求</div>' +
+        '</div>' +
+        '<div class="sp-page-right">' +
+        allRightBadge +
+        '</div>' +
+        '</button>' +
+        '</li>'
+    );
+
+    // 若用户手动收起页面列表，仅展示「全部页面」与当前选中的单页
+    const visibleRoutes = state.pagesCollapsed
+      ? routes.filter(function (r) {
+          return r.route === state.selectedRoute;
+        })
+      : routes;
+
+    visibleRoutes.forEach(function (r, idx) {
+      const isSelected = r.route === state.selectedRoute;
+      const isLatestPage = idx === 0 && !state.pagesCollapsed;
+      const readableTitle = formatPageTitle(r.pageTitle, r.route);
+      const activeErrs = r.activeAnomalyCount || 0;
+      const ignoredErrs = r.ignoredCount || 0;
+
+      let rightBadge = '<span class="sp-pill-ok">正常</span>';
+      if (activeErrs > 0) {
+        rightBadge = '<span class="sp-pill-alert">' + activeErrs + ' 异常</span>';
+      } else if (ignoredErrs > 0) {
+        rightBadge = '<span class="sp-pill-muted">已忽略 ' + ignoredErrs + '</span>';
+      }
+
+      itemsHtml.push(
+        '<li>' +
+          '<button type="button" class="sp-page-item ' +
           (isSelected ? 'is-selected' : '') +
-          '" data-action="select-route" data-route="' +
+          '" data-route="' +
           escapeHtml(r.route) +
           '">' +
-          '<div class="sp-route-top">' +
-          '<span class="sp-route-path">' +
+          '<div class="sp-page-main">' +
+          '<div class="sp-page-title-row">' +
+          '<span class="sp-page-title" title="' +
+          escapeHtml(readableTitle) +
+          '">' +
+          escapeHtml(readableTitle) +
+          '</span>' +
+          (isLatestPage ? '<span class="sp-page-current-flag">当前页</span>' : '') +
+          '</div>' +
+          '<div class="sp-page-route-sub">' +
           escapeHtml(r.route) +
-          '</span>' +
-          '<span class="sp-route-time">' +
-          formatTimeClock(r.lastVisitedAt) +
-          '</span>' +
-          '</div>' +
-          '<div class="sp-route-stats">' +
-          '<span>总接口 <strong>' +
+          ' · ' +
           r.totalRequests +
-          '</strong></span>' +
-          '<span class="' +
-          dupClass +
-          '">重复告警 <strong>' +
-          r.duplicateCount +
-          '</strong></span>' +
-          '<span class="' +
-          stormClass +
-          '">N+1 风暴 <strong>' +
-          r.stormCount +
-          '</strong></span>' +
-          healthHint +
+          ' 请求 · ' +
+          formatTimeClock(r.lastVisitedAt) +
           '</div>' +
-          '</button></li>'
-        );
-      })
-      .join('');
+          '</div>' +
+          '<div class="sp-page-right">' +
+          rightBadge +
+          '</div>' +
+          '</button>' +
+          '</li>'
+      );
+    });
 
-    els.routeList.innerHTML = html;
+    els.routeList.innerHTML = itemsHtml.join('');
   }
 
-  function getActiveRouteObject() {
-    const routes = (state.report && state.report.routes) || [];
-    for (let i = 0; i < routes.length; i++) {
-      if (routes[i].route === state.selectedRoute) {
-        return routes[i];
-      }
+  function renderWorkspaceTabsAndContent() {
+    const data = getFilteredData();
+
+    els.tabCountAnomalies.textContent = String(data.anomalies.length);
+    if (data.anomalies.length > 0) {
+      els.tabCountAnomalies.classList.add('has-red');
+    } else {
+      els.tabCountAnomalies.classList.remove('has-red');
     }
-    return null;
-  }
+    els.tabCountIgnored.textContent = String(data.ignoredAnomalies.length);
+    els.tabCountPatterns.textContent = String(data.patterns.length);
+    els.tabCountStream.textContent = String(data.stream.length);
 
-  function renderSelectedRouteDetails() {
-    const routeObj = getActiveRouteObject();
-    if (!routeObj) {
-      els.routeDetailSection.classList.add('sp-hidden');
-      return;
-    }
-
-    els.routeDetailSection.classList.remove('sp-hidden');
-    els.detailRouteTitle.textContent = routeObj.route;
-
-    els.tabCountAnomalies.textContent = String(routeObj.anomalies.length);
-    els.tabCountPatterns.textContent = String(routeObj.patterns.length);
-    els.tabCountStream.textContent = String(routeObj.stream.length);
-
-    const tabs = [els.tabAnomalies, els.tabPatterns, els.tabStream];
-    tabs.forEach(function (tabBtn) {
-      const isMatch = tabBtn.getAttribute('data-tab') === state.activeDetailTab;
-      tabBtn.classList.toggle('is-active', isMatch);
-      tabBtn.setAttribute('aria-selected', isMatch ? 'true' : 'false');
+    const tabs = [
+      { el: els.tabAnomalies, key: 'anomalies' },
+      { el: els.tabIgnored, key: 'ignored' },
+      { el: els.tabPatterns, key: 'patterns' },
+      { el: els.tabStream, key: 'stream' }
+    ];
+    tabs.forEach(function (t) {
+      const active = state.activeDetailTab === t.key;
+      t.el.classList.toggle('is-active', active);
+      t.el.setAttribute('aria-selected', active ? 'true' : 'false');
     });
 
     if (state.activeDetailTab === 'anomalies') {
-      renderAnomaliesList(routeObj);
+      renderActiveAnomaliesTab(data);
+    } else if (state.activeDetailTab === 'ignored') {
+      renderIgnoredAnomaliesTab(data);
     } else if (state.activeDetailTab === 'patterns') {
-      renderPatternsList(routeObj);
+      renderPatternsTab(data);
     } else {
-      renderStreamList(routeObj);
+      renderStreamTab(data);
     }
   }
 
-  function renderAnomaliesList(routeObj) {
-    if (routeObj.anomalies.length === 0) {
-      els.detailTabContent.innerHTML =
-        '<div class="sp-empty">' +
-        '<p class="sp-empty-title">当前路由未检出接口异常</p>' +
-        '<p>共采集 ' +
-        routeObj.totalRequests +
-        ' 条请求，未触发重复调用或 N+1 详情并发风暴阈值。</p>' +
-        '</div>';
-      return;
-    }
+  function buildPageBreadcrumbHtml(pageTitle, route) {
+    const displayTitle = formatPageTitle(pageTitle, route);
+    const showSeparateRoute = displayTitle !== route;
+    return (
+      '<div class="sp-card-page-ctx">' +
+      '<div class="sp-card-page-left">' +
+      '<span class="sp-ctx-title" title="页面标题: ' +
+      escapeHtml(displayTitle) +
+      '">' +
+      escapeHtml(displayTitle) +
+      '</span>' +
+      (showSeparateRoute
+        ? '<span class="sp-ctx-route" title="页面路由: ' +
+          escapeHtml(route) +
+          '">' +
+          escapeHtml(route) +
+          '</span>'
+        : '') +
+      '</div>' +
+      '</div>'
+    );
+  }
 
-    els.detailTabContent.innerHTML = routeObj.anomalies
-      .map(function (item) {
+  function formatEndpointWithMethod(method, displayTarget) {
+    const m = String(method || 'GET').toUpperCase();
+    let rest = String(displayTarget || '');
+    if (rest.toUpperCase().startsWith(m + ' ')) {
+      rest = rest.slice(m.length + 1);
+    }
+    return (
+      '<span class="sp-method sp-method-' +
+      escapeHtml(m) +
+      '">' +
+      escapeHtml(m) +
+      '</span>' +
+      escapeHtml(rest)
+    );
+  }
+
+  function renderActiveAnomaliesTab(data) {
+    const list = data.anomalies;
+    const ignoredCount = data.ignoredAnomalies.length;
+    const htmlBlocks = [];
+
+    if (list.length === 0) {
+      htmlBlocks.push(
+        '<div class="sp-empty">' +
+          '<p class="sp-empty-title">当前范围内无待处理异常</p>' +
+          '<p>未检出突发重复请求、累计重复请求或详情接口 N+1 并发风暴。</p>' +
+          '</div>'
+      );
+    } else {
+      list.forEach(function (item) {
         const isExpanded = state.expandedIds.has(item.id);
-        const cardSeverityClass = item.severity === 'critical' ? 'is-critical' : 'is-warning';
+        const cardTone = item.severity === 'critical' ? 'is-critical' : 'is-warning';
 
         const badgesHtml = (item.badges || [])
           .map(function (b) {
-            const cls =
-              b.tone === 'critical'
-                ? 'sp-tag-critical'
-                : b.tone === 'polling'
-                ? 'sp-tag-polling'
-                : 'sp-tag-warning';
-            return '<span class="sp-tag ' + cls + '">' + escapeHtml(b.label) + '</span>';
+            return '<span class="sp-tag sp-tag-' + escapeHtml(b.tone) + '">' + escapeHtml(b.label) + '</span>';
           })
           .join('');
 
         const samplesHtml = (item.samples || [])
           .map(function (s, idx) {
-            const timingLabel =
-              typeof s.deltaMs === 'number'
-                ? '+' + s.deltaMs + 'ms'
-                : '调用 ' + (s.callCount || 1) + ' 次';
-            const statusCls = s.status >= 200 && s.status < 400 ? 'sp-status-ok' : 'sp-status-err';
+            const metaRight =
+              item.kind === 'DETAIL_STORM'
+                ? 'HTTP ' + escapeHtml(s.status) + ' · ' + escapeHtml(s.duration) + 'ms · ' + s.callCount + '次'
+                : '+' + escapeHtml(s.deltaMs) + 'ms · HTTP ' + escapeHtml(s.status) + ' · ' + escapeHtml(s.duration) + 'ms';
             return (
               '<div class="sp-sample-item">' +
-              '<div class="sp-sample-meta">' +
-              '<span>样本 #' +
+              '<div class="sp-sample-meta"><span>样本 #' +
               (idx + 1) +
-              ' · ' +
-              escapeHtml(timingLabel) +
-              '</span>' +
-              '<span class="' +
-              statusCls +
-              '">HTTP ' +
-              escapeHtml(s.status || 'ERR') +
-              ' · ' +
-              escapeHtml(s.duration) +
-              'ms</span>' +
-              '</div>' +
+              '</span><span>' +
+              metaRight +
+              '</span></div>' +
               '<div class="sp-sample-url">' +
               escapeHtml(s.method) +
               ' ' +
@@ -409,83 +664,155 @@
                 .join('')
             : '<div class="sp-stack-box">未捕获到业务调用栈帧</div>';
 
-        return (
+        htmlBlocks.push(
           '<article class="sp-card ' +
-          cardSeverityClass +
-          '">' +
-          '<div class="sp-card-head">' +
+            cardTone +
+            '">' +
+            buildPageBreadcrumbHtml(item.pageTitle, item.route) +
+            '<div class="sp-card-top">' +
+            '<div class="sp-tags-row">' +
+            badgesHtml +
+            '<span class="sp-anomaly-title">' +
+            escapeHtml(item.title) +
+            '</span>' +
+            '</div>' +
+            '</div>' +
+            '<div class="sp-endpoint-box">' +
+            formatEndpointWithMethod(item.method, item.displayTarget) +
+            '</div>' +
+            '<p class="sp-desc">' +
+            escapeHtml(item.description) +
+            '</p>' +
+            '<div class="sp-card-footer">' +
+            '<div class="sp-metrics-inline">' +
+            '<span>调用 <strong>' +
+            item.totalCalls +
+            '</strong></span>' +
+            '<span>不同入参 <strong>' +
+            item.uniqueFingerprints +
+            '</strong></span>' +
+            '<span>均耗时 <strong>' +
+            item.avgDurationMs +
+            'ms</strong></span>' +
+            '<button type="button" class="sp-expand-btn" data-action="toggle-expand" data-target-id="' +
+            escapeHtml(item.id) +
+            '" aria-expanded="' +
+            (isExpanded ? 'true' : 'false') +
+            '">' +
+            (isExpanded ? '收起样本 ▴' : '样本与调用栈 (' + item.samples.length + ') ▾') +
+            '</button>' +
+            '</div>' +
+            '<div class="sp-card-actions">' +
+            '<button type="button" class="sp-action-chip" data-action="ignore-anomaly" data-anomaly-id="' +
+            escapeHtml(item.id) +
+            '" title="忽略该异常项，不再触发红点报警（可随时在已忽略页签恢复）">忽略</button>' +
+            '<button type="button" class="sp-action-chip sp-action-chip-accent" data-action="copy-single-ai" data-anomaly-id="' +
+            escapeHtml(item.id) +
+            '">复制诊断</button>' +
+            '</div>' +
+            '</div>' +
+            (isExpanded
+              ? '<div class="sp-drawer">' +
+                '<div><div class="sp-sub-label">触发入参样本 (' +
+                item.samples.length +
+                ')</div><div class="sp-sample-list">' +
+                samplesHtml +
+                '</div></div>' +
+                '<div><div class="sp-sub-label">前端业务调用栈</div>' +
+                stacksHtml +
+                '</div>' +
+                '</div>'
+              : '') +
+            '</article>'
+        );
+      });
+    }
+
+    if (ignoredCount > 0) {
+      htmlBlocks.push(
+        '<div class="sp-ignored-hint">' +
+          '<span>已忽略 <strong>' +
+          ignoredCount +
+          '</strong> 项异常（不再报警与计入红点）</span>' +
+          '<button type="button" class="sp-link-btn" data-action="switch-to-ignored">查看 / 取消忽略</button>' +
+          '</div>'
+      );
+    }
+
+    els.detailTabContent.innerHTML = htmlBlocks.join('');
+  }
+
+  function renderIgnoredAnomaliesTab(data) {
+    const ignoredList = data.ignoredAnomalies;
+    if (ignoredList.length === 0) {
+      els.detailTabContent.innerHTML =
+        '<div class="sp-empty">' +
+        '<p class="sp-empty-title">暂无已忽略的异常项</p>' +
+        '<p>在「异常告警」列表中对已知的合理轮询或白名单接口点击「忽略」后，将在此处集中管理并支持随时恢复。</p>' +
+        '</div>';
+      return;
+    }
+
+    const headerBar =
+      '<div class="sp-ignored-toolbar">' +
+      '<span>共已忽略 <strong>' +
+      ignoredList.length +
+      '</strong> 项异常，已停止红点提醒</span>' +
+      '<button type="button" class="sp-link-btn" data-action="unignore-all">全部取消忽略</button>' +
+      '</div>';
+
+    const cardsHtml = ignoredList
+      .map(function (item) {
+        const kindLabel = item.kind === 'DETAIL_STORM' ? 'N+1 详情风暴' : '重复接口调用';
+        return (
+          '<article class="sp-card is-ignored">' +
+          buildPageBreadcrumbHtml(item.pageTitle, item.route) +
+          '<div class="sp-card-top">' +
           '<div class="sp-tags-row">' +
-          badgesHtml +
+          '<span class="sp-tag sp-tag-ignored">已忽略 · ' +
+          escapeHtml(kindLabel) +
+          '</span>' +
+          '<span class="sp-anomaly-title">' +
+          escapeHtml(item.title || kindLabel) +
+          '</span>' +
           '</div>' +
-          '<button type="button" class="sp-btn sp-btn-ai" data-action="copy-anomaly-ai" data-anomaly-id="' +
-          escapeHtml(item.id) +
-          '">复制给 AI</button>' +
+          '<button type="button" class="sp-action-chip sp-action-chip-accent" data-action="unignore-anomaly" data-ignore-key="' +
+          escapeHtml(item.ignoreKey) +
+          '">取消忽略</button>' +
           '</div>' +
-          '<code class="sp-pattern-code">' +
-          escapeHtml(item.pattern) +
-          '</code>' +
-          (item.kind === 'DUPLICATE' && item.displayTarget !== item.pattern
-            ? '<div class="sp-card-desc">命中指纹：<code>' +
-              escapeHtml(item.displayTarget) +
-              '</code></div>'
-            : '') +
-          '<p class="sp-card-desc">' +
-          escapeHtml(item.title) +
-          ' — ' +
-          escapeHtml(item.description) +
-          '</p>' +
-          '<div class="sp-metrics-row">' +
-          '<span>总次数 <strong>' +
-          item.totalCalls +
-          '</strong></span>' +
-          '<span>不同入参 <strong>' +
-          item.uniqueFingerprints +
-          '</strong></span>' +
-          '<span>均耗时 <strong>' +
-          item.avgDurationMs +
-          'ms</strong></span>' +
-          '<button type="button" class="sp-expand-btn" data-action="toggle-expand" data-target-id="' +
-          escapeHtml(item.id) +
-          '" aria-expanded="' +
-          (isExpanded ? 'true' : 'false') +
-          '">' +
-          (isExpanded ? '收起详情' : '入参样本与调用栈') +
-          '</button>' +
+          '<div class="sp-endpoint-box">' +
+          formatEndpointWithMethod(item.method || 'GET', item.displayTarget || item.pattern || '') +
           '</div>' +
-          (isExpanded
-            ? '<div class="sp-drawer">' +
-              '<div><div class="sp-sub-label">入参样本 (' +
-              item.samples.length +
-              ')</div><div class="sp-sample-list">' +
-              samplesHtml +
-              '</div></div>' +
-              '<div><div class="sp-sub-label">前端业务调用栈</div>' +
-              stacksHtml +
-              '</div>' +
-              '</div>'
+          (item.description
+            ? '<p class="sp-desc">' + escapeHtml(item.description) + '</p>'
             : '') +
           '</article>'
         );
       })
       .join('');
+
+    els.detailTabContent.innerHTML = headerBar + cardsHtml;
   }
 
-  function renderPatternsList(routeObj) {
-    if (routeObj.patterns.length === 0) {
-      els.detailTabContent.innerHTML = '<div class="sp-empty">当前路由暂无接口模板数据</div>';
+  function renderPatternsTab(data) {
+    const patterns = data.patterns;
+    if (patterns.length === 0) {
+      els.detailTabContent.innerHTML = '<div class="sp-empty">当前范围内暂无接口模板数据</div>';
       return;
     }
 
-    els.detailTabContent.innerHTML = routeObj.patterns
+    els.detailTabContent.innerHTML = patterns
       .map(function (p) {
-        const expandKey = 'pat::' + routeObj.route + '::' + p.pattern;
+        const expandKey = 'pat::' + p.route + '::' + p.pattern;
         const isExpanded = state.expandedIds.has(expandKey);
         const tags = [];
         if (p.hasStorm) {
           tags.push('<span class="sp-tag sp-tag-critical">N+1 风暴</span>');
+        } else if (p.hasIgnoredStorm) {
+          tags.push('<span class="sp-tag sp-tag-ignored">风暴已忽略</span>');
         }
         if (p.duplicateCount > 0) {
-          tags.push('<span class="sp-tag sp-tag-warning">重复指纹 ×' + p.duplicateCount + '</span>');
+          tags.push('<span class="sp-tag sp-tag-warning">重复 ×' + p.duplicateCount + '</span>');
         }
 
         const samplesHtml = (p.samples || [])
@@ -514,11 +841,13 @@
 
         return (
           '<article class="sp-card">' +
+          buildPageBreadcrumbHtml(p.pageTitle, p.route) +
           (tags.length > 0 ? '<div class="sp-tags-row">' + tags.join('') + '</div>' : '') +
-          '<code class="sp-pattern-code">' +
-          escapeHtml(p.pattern) +
-          '</code>' +
-          '<div class="sp-metrics-row">' +
+          '<div class="sp-endpoint-box">' +
+          formatEndpointWithMethod(p.method, p.pattern) +
+          '</div>' +
+          '<div class="sp-card-footer">' +
+          '<div class="sp-metrics-inline">' +
           '<span>总调用 <strong>' +
           p.totalCalls +
           '</strong></span>' +
@@ -529,12 +858,13 @@
           p.avgDurationMs +
           'ms</strong></span>' +
           (p.errorCount > 0
-            ? '<span class="sp-status-err">异常响应 <strong>' + p.errorCount + '</strong></span>'
+            ? '<span class="sp-status-err">失败 <strong>' + p.errorCount + '</strong></span>'
             : '') +
+          '</div>' +
           '<button type="button" class="sp-expand-btn" data-action="toggle-expand" data-target-id="' +
           escapeHtml(expandKey) +
           '">' +
-          (isExpanded ? '收起样本' : '查看样本') +
+          (isExpanded ? '收起样本 ▴' : '查看样本 ▾') +
           '</button>' +
           '</div>' +
           (isExpanded
@@ -546,21 +876,22 @@
       .join('');
   }
 
-  function renderStreamList(routeObj) {
-    if (routeObj.stream.length === 0) {
-      els.detailTabContent.innerHTML = '<div class="sp-empty">当前路由暂无请求流水</div>';
+  function renderStreamTab(data) {
+    const stream = data.stream;
+    if (stream.length === 0) {
+      els.detailTabContent.innerHTML = '<div class="sp-empty">当前范围内暂无请求流水</div>';
       return;
     }
 
-    els.detailTabContent.innerHTML = routeObj.stream
+    els.detailTabContent.innerHTML = stream
       .map(function (req) {
         const expandKey = 'req::' + req.id;
         const isExpanded = state.expandedIds.has(expandKey);
         const statusCls = req.status >= 200 && req.status < 400 ? 'sp-status-ok' : 'sp-status-err';
-        const methodCls = 'sp-method-' + escapeHtml(req.method);
 
         return (
           '<article class="sp-card">' +
+          buildPageBreadcrumbHtml(req.pageTitle, req.route) +
           '<div class="sp-sample-meta">' +
           '<span>' +
           formatTimeClock(req.timestamp) +
@@ -575,22 +906,17 @@
           escapeHtml(req.duration) +
           'ms</span>' +
           '</div>' +
-          '<div class="sp-pattern-code">' +
-          '<span class="sp-method ' +
-          methodCls +
-          '">' +
-          escapeHtml(req.method) +
-          '</span>' +
-          escapeHtml(req.pathWithQuery) +
+          '<div class="sp-endpoint-box">' +
+          formatEndpointWithMethod(req.method, req.method + ' ' + req.pathWithQuery) +
           '</div>' +
-          '<div class="sp-metrics-row">' +
-          '<span>模板: <code>' +
+          '<div class="sp-card-footer">' +
+          '<span class="sp-metrics-inline">模板: <code>' +
           escapeHtml(req.pattern) +
           '</code></span>' +
           '<button type="button" class="sp-expand-btn" data-action="toggle-expand" data-target-id="' +
           escapeHtml(expandKey) +
           '">' +
-          (isExpanded ? '收起' : 'Body 与调用栈') +
+          (isExpanded ? '收起 ▴' : 'Body 与调用栈 ▾') +
           '</button>' +
           '</div>' +
           (isExpanded
@@ -613,46 +939,53 @@
       .join('');
   }
 
-  // ==================== AI 修复诊断单 Markdown 生成器 ====================
+  // ==================== AI 修复诊断单 Markdown 生成器（附带页面标题 Title + 路由 Route） ====================
   function buildOptimizationAdvice(anomaly) {
     if (anomaly.kind === 'DETAIL_STORM') {
       return [
-        '1. **合并批量详情查询（消除 N+1）**：避免在列表渲染（如 `.map()` 循环或列表子组件 `useEffect` / `onMounted`）中逐条根据 ID 请求详情接口；建议推动后端提供批量接口（如 `?ids=1,2,3` 或 `POST /batch`）一次拉取。',
-        '2. **列表主接口字段下沉**：核查详情接口返回的字段是否可直接由上游列表接口聚合返回，减少前端二次瀑布流请求。',
-        '3. **DataLoader 微批合并兜底**：若短期无法改动后端接口，可在前端请求层引入 16ms~50ms 时间窗队列合并或并发限流缓存，避免同一路由瞬间打满浏览器并发连接池。'
+        '1. **合并批量详情查询（消除 N+1）**：避免在列表渲染或子组件挂载生命周期中逐条按 ID 请求详情接口；建议改为批量查询接口（如 `?ids=1,2,3` 或 `POST /batch`）一次拉取。',
+        '2. **列表主接口字段下沉**：核查详情字段是否可直接由列表主接口返回，消除二次瀑布流请求。',
+        '3. **请求层微批队列兜底**：若短期无法改造后端接口，可在前端引入 20ms~50ms DataLoader 合并窗口与结果缓存。'
       ].join('\n');
     }
 
     const tips = [];
     if (anomaly.isBurst) {
       tips.push(
-        '1. **请求单飞去重（In-flight Deduplication）**：同一时间窗口内多个组件同时挂载并请求相同精确指纹接口，建议在基础请求封装层按 `fingerprint` 复用未决 Promise，或使用 TanStack Query / SWR 共享状态。',
-        '2. **排查副作用重复触发**：检查 `useEffect` / `watch` 依赖数组引用是否不稳定（如每次渲染新建对象/函数），以及父子组件是否重复拉取同一全局用户信息或配置接口。'
+        '1. **在飞请求复用（In-flight Promise Deduplication）**：对相同 `fingerprint` 的并发请求复用同一个未决 Promise，防止父子/兄弟组件同时挂载重复拉取。'
+      );
+      tips.push(
+        '2. **状态共享提升**：将该接口响应提升至页面级 Store 或采用 SWR / React Query / Pinia 请求缓存策略。'
       );
     }
     if (anomaly.isPolling) {
       tips.push(
-        '3. **轮询策略审视（已识别疑似固定间隔轮询）**：请确认该定时请求是否为预期业务轮询；若是，请确保在组件卸载时清理定时器，并在 `document.hidden === true`（标签页切入后台）时暂停轮询或改用 SSE / WebSocket。'
+        '3. **轮询策略核查**：检测到固定间隔定时请求，请确认业务是否必须轮询；若是，建议在 `document.hidden`（切出标签页）时暂停轮询，或改用 SSE / WebSocket 推送。'
       );
     } else if (anomaly.isCumulative) {
       tips.push(
-        '3. **引入短周期数据缓存（Stale-While-Revalidate）**：针对同一路由内反复触发的只读查询接口，建议配置内存缓存与失效时间，避免 Tab 切换或弹窗开关反复重拉相同入参数据。'
+        '3. **排查组件无效重渲染或依赖抖动**：检查 `useEffect` / `watch` 依赖项是否传入了每次渲染新建的对象引用导致重复触发请求。'
       );
     }
     return tips.join('\n');
   }
 
-  function formatAnomalyMarkdownBlock(anomaly, indexPrefix) {
-    const headingPrefix = indexPrefix ? '### ' + indexPrefix + '. ' : '### ';
+  function formatAnomalyMarkdownBlock(anomaly, indexNum, headingLevel) {
     const tagNames = (anomaly.badges || [])
       .map(function (b) {
-        return '`' + b.label + '`';
+        return '【' + b.label + '】';
       })
-      .join(' ');
+      .join('');
+    const prefix = headingLevel || '###';
+    const headingPrefix = indexNum ? prefix + ' ' + indexNum + '. ' : prefix + ' ';
+    const pageTitle = formatPageTitle(anomaly.pageTitle, anomaly.route);
 
     const sampleLines = (anomaly.samples || []).slice(0, 5).map(function (s, idx) {
       const bodySuffix = s.bodySummary ? ' | Body: `' + s.bodySummary.replace(/`/g, "'") + '`' : '';
-      const delta = typeof s.deltaMs === 'number' ? ' (+' + s.deltaMs + 'ms)' : '';
+      const delta =
+        anomaly.kind === 'DUPLICATE' && typeof s.deltaMs === 'number'
+          ? ' (距首次 +' + s.deltaMs + 'ms)'
+          : '';
       return (
         '  ' +
         (idx + 1) +
@@ -678,6 +1011,8 @@
 
     return [
       headingPrefix + tagNames + ' ' + anomaly.title,
+      '- **所属页面标题**：' + pageTitle,
+      '- **页面路由 (Route)**：`' + anomaly.route + '`',
       '- **接口归一化模板 (Pattern)**：`' + anomaly.pattern + '`',
       '- **问题描述**：' +
         anomaly.description +
@@ -700,68 +1035,134 @@
   }
 
   function generateSingleAnomalyMarkdown(routeObj, anomaly) {
+    const pageTitle = formatPageTitle(anomaly.pageTitle || routeObj.pageTitle, routeObj.route);
     return [
       '## 前端接口调用健康度 AI 修复诊断单',
       '',
       '- **站点域名**：`' + (state.activeOrigin || state.activeHostname || '当前站点') + '`',
+      '- **页面标题**：' + pageTitle,
       '- **页面路由 (Route)**：`' + routeObj.route + '`',
       '- **请帮我定位并修复以下前端接口调用健康度问题**：',
       '',
-      formatAnomalyMarkdownBlock(anomaly, null)
+      formatAnomalyMarkdownBlock(anomaly, null, '###')
     ].join('\n');
   }
 
   function generateRouteMarkdown(routeObj) {
+    const pageTitle = formatPageTitle(routeObj.pageTitle, routeObj.route);
     const header = [
-      '## 前端页面接口调用健康度 AI 修复诊断单（整页汇总）',
+      '## 前端页面接口调用健康度 AI 修复诊断单（单页汇总）',
       '',
       '- **站点域名**：`' + (state.activeOrigin || state.activeHostname || '当前站点') + '`',
+      '- **页面标题**：' + pageTitle,
       '- **页面路由 (Route)**：`' + routeObj.route + '`',
-      '- **页面统计概览**：总接口请求 **' +
+      '- **页面统计概览**：总请求 **' +
         routeObj.totalRequests +
-        '** 次 · 重复调用告警 **' +
+        '** 次 · 待处理重复告警 **' +
         routeObj.duplicateCount +
-        '** 项 · N+1 详情风暴 **' +
+        '** 项 · 待处理 N+1 风暴 **' +
         routeObj.stormCount +
         '** 项',
       ''
     ];
 
     if (routeObj.anomalies.length === 0) {
-      header.push(
-        '> 当前页面暂未触发异常告警。以下为调用频次最高的接口模板汇总：',
-        ''
-      );
-      routeObj.patterns.slice(0, 5).forEach(function (p, i) {
-        header.push(
-          i +
-            1 +
-            '. `' +
-            p.pattern +
-            '` — 调用 ' +
-            p.totalCalls +
-            ' 次，不同入参 ' +
-            p.uniqueFingerprints +
-            ' 个，平均耗时 ' +
-            p.avgDurationMs +
-            'ms'
-        );
-      });
+      header.push('> 当前页面无待处理异常告警。');
       return header.join('\n');
     }
 
-    header.push('请结合以下采集到的接口模板、入参样本与前端调用栈，帮我重构优化对应组件的数据请求逻辑：', '');
+    header.push('请结合以下接口模板、入参样本与前端调用栈，帮我优化对应页面的数据请求逻辑：', '');
     routeObj.anomalies.forEach(function (anomaly, idx) {
-      header.push(formatAnomalyMarkdownBlock(anomaly, idx + 1), '');
+      header.push(formatAnomalyMarkdownBlock(anomaly, idx + 1, '###'), '');
     });
 
     return header.join('\n').trim();
   }
 
-  async function copyMarkdownToClipboard(markdownText, labelText) {
-    state.lastCopiedMarkdown = markdownText;
-    let copied = false;
+  function generateAllAnomaliesMarkdown() {
+    const routes = (state.report && state.report.routes) || [];
+    const affectedRoutes = routes.filter(function (r) {
+      return r.anomalies && r.anomalies.length > 0;
+    });
+    const summary = (state.report && state.report.summary) || {
+      totalRequests: 0,
+      totalDuplicates: 0,
+      totalStorms: 0,
+      totalActiveAnomalies: 0,
+      totalIgnoredAnomalies: 0
+    };
 
+    const lines = [
+      '# 前端接口调用健康度巡检 — 全站未忽略异常 AI 修复诊断单',
+      '',
+      '- **站点域名**：`' + (state.activeOrigin || state.activeHostname || '当前站点') + '`',
+      '- **巡检阈值配置**：突发窗口 `' +
+        state.config.burstWindowMs +
+        'ms`（≥ `' +
+        state.config.burstThreshold +
+        '` 次） · 累计重复 ≥ `' +
+        state.config.duplicateThreshold +
+        '` 次 · N+1 风暴不同入参 ≥ `' +
+        state.config.stormThreshold +
+        '` 个',
+      '- **全局异常汇总**：涉及 **' +
+        affectedRoutes.length +
+        '** 个业务页面 · 共检出 **' +
+        summary.totalActiveAnomalies +
+        '** 项待处理接口异常（重复调用 **' +
+        summary.totalDuplicates +
+        '** 项，N+1 详情风暴 **' +
+        summary.totalStorms +
+        '** 项' +
+        (summary.totalIgnoredAnomalies > 0
+          ? '；另有 ' + summary.totalIgnoredAnomalies + ' 项已手动忽略未列入'
+          : '') +
+        '）',
+      '',
+      '请结合以下按「页面标题 + 路由」归类的异常接口模板、入参样本与前端业务调用栈，逐项排查并优化前端请求代码：',
+      ''
+    ];
+
+    affectedRoutes.forEach(function (routeObj, rIdx) {
+      const pageTitle = formatPageTitle(routeObj.pageTitle, routeObj.route);
+      lines.push(
+        '---',
+        '',
+        '## 页面 ' +
+          (rIdx + 1) +
+          '：' +
+          pageTitle +
+          '（路由 `' +
+          routeObj.route +
+          '` · 待处理异常 ' +
+          routeObj.anomalies.length +
+          ' 项）',
+        ''
+      );
+      routeObj.anomalies.forEach(function (anomaly, aIdx) {
+        lines.push(formatAnomalyMarkdownBlock(anomaly, rIdx + 1 + '.' + (aIdx + 1), '###'), '');
+      });
+    });
+
+    return lines.join('\n').trim();
+  }
+
+  function showToastFeedback(messageText, markdownPreviewText) {
+    els.toastMessage.textContent = messageText;
+    if (markdownPreviewText) {
+      state.lastCopiedMarkdown = markdownPreviewText;
+      els.toastMdPreview.textContent = markdownPreviewText;
+      els.btnToggleMdPreview.classList.remove('sp-hidden');
+    } else {
+      els.toastMdPreview.classList.add('sp-hidden');
+      els.btnToggleMdPreview.classList.add('sp-hidden');
+      els.btnToggleMdPreview.textContent = '预览 Markdown';
+    }
+    els.toastBar.classList.remove('sp-hidden');
+  }
+
+  async function copyMarkdownToClipboard(markdownText, labelText) {
+    let copied = false;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(markdownText);
@@ -787,14 +1188,15 @@
       }
     }
 
-    els.toastMessage.textContent = copied
-      ? '已复制「' + labelText + '」到剪贴板'
-      : '已生成「' + labelText + '」（点击右侧预览手动复制）';
-    els.toastMdPreview.textContent = markdownText;
-    els.toastBar.classList.remove('sp-hidden');
+    showToastFeedback(
+      copied
+        ? '已复制「' + labelText + '」到剪贴板'
+        : '已生成「' + labelText + '」（点击预览手动复制）',
+      markdownText
+    );
   }
 
-  // ==================== 事件绑定 ====================
+  // ==================== 事件交互绑定 ====================
   async function setCurrentDomainMonitor(enabled) {
     if (!state.activeHostname || state.activeTabId === null) return;
     const res = await sendBgMessage({
@@ -822,33 +1224,21 @@
     setCurrentDomainMonitor(true);
   });
 
+  els.btnCopyAllAnomalies.addEventListener('click', function () {
+    const summary = (state.report && state.report.summary) || {};
+    const count = summary.totalActiveAnomalies || 0;
+    if (count === 0) return;
+    const md = generateAllAnomaliesMarkdown();
+    copyMarkdownToClipboard(md, '全站 ' + count + ' 项异常诊断单');
+  });
+
   els.btnToggleConfig.addEventListener('click', function () {
     const isHidden = els.configPanel.classList.toggle('sp-hidden');
     els.btnToggleConfig.setAttribute('aria-expanded', isHidden ? 'false' : 'true');
   });
 
-  els.btnResetConfig.addEventListener('click', async function () {
-    const defaultCfg = {
-      burstWindowMs: 2000,
-      burstThreshold: 2,
-      duplicateThreshold: 3,
-      stormThreshold: 5
-    };
-    const res = await sendBgMessage({
-      type: 'UPDATE_CONFIG',
-      tabId: state.activeTabId,
-      config: defaultCfg
-    });
-    if (res && res.ok) {
-      state.config = res.config;
-      state.report = res.report;
-      syncConfigInputs();
-      renderAll();
-    }
-  });
-
   els.btnSaveConfig.addEventListener('click', async function () {
-    const nextCfg = {
+    const nextConfig = {
       burstWindowMs: Number(els.cfgBurstWindow.value) || 2000,
       burstThreshold: Number(els.cfgBurstThreshold.value) || 2,
       duplicateThreshold: Number(els.cfgDupThreshold.value) || 3,
@@ -857,7 +1247,31 @@
     const res = await sendBgMessage({
       type: 'UPDATE_CONFIG',
       tabId: state.activeTabId,
-      config: nextCfg
+      hostname: state.activeHostname,
+      config: nextConfig
+    });
+    if (res && res.ok) {
+      state.config = res.config;
+      state.report = res.report;
+      syncConfigInputs();
+      els.configPanel.classList.add('sp-hidden');
+      els.btnToggleConfig.setAttribute('aria-expanded', 'false');
+      renderAll();
+    }
+  });
+
+  els.btnResetConfig.addEventListener('click', async function () {
+    const defaults = {
+      burstWindowMs: 2000,
+      burstThreshold: 2,
+      duplicateThreshold: 3,
+      stormThreshold: 5
+    };
+    const res = await sendBgMessage({
+      type: 'UPDATE_CONFIG',
+      tabId: state.activeTabId,
+      hostname: state.activeHostname,
+      config: defaults
     });
     if (res && res.ok) {
       state.config = res.config;
@@ -876,67 +1290,141 @@
     });
     if (res && res.ok) {
       state.report = res.report;
-      state.selectedRoute = null;
+      state.selectedRoute = ALL_PAGES_KEY;
       state.expandedIds.clear();
       renderAll();
     }
   });
 
+  els.btnTogglePagesCollapse.addEventListener('click', function () {
+    state.pagesCollapsed = !state.pagesCollapsed;
+    renderPageFilterList();
+  });
+
   els.routeList.addEventListener('click', function (e) {
-    const btn = e.target.closest('[data-action="select-route"]');
+    const btn = e.target.closest('[data-route]');
     if (!btn) return;
     const route = btn.getAttribute('data-route');
     if (route) {
       state.selectedRoute = route;
-      renderRouteList();
-      renderSelectedRouteDetails();
+      renderAll();
     }
   });
 
-  [els.tabAnomalies, els.tabPatterns, els.tabStream].forEach(function (tabBtn) {
+  [els.tabAnomalies, els.tabIgnored, els.tabPatterns, els.tabStream].forEach(function (tabBtn) {
     tabBtn.addEventListener('click', function () {
-      const targetTab = tabBtn.getAttribute('data-tab');
-      if (targetTab && targetTab !== state.activeDetailTab) {
-        state.activeDetailTab = targetTab;
-        renderSelectedRouteDetails();
+      const nextTab = tabBtn.getAttribute('data-tab');
+      if (nextTab) {
+        state.activeDetailTab = nextTab;
+        renderWorkspaceTabsAndContent();
       }
     });
   });
 
   els.btnCopyRouteAi.addEventListener('click', function () {
-    const routeObj = getActiveRouteObject();
-    if (!routeObj) return;
-    const md = generateRouteMarkdown(routeObj);
-    copyMarkdownToClipboard(md, routeObj.route + ' 页面诊断单');
+    const data = getFilteredData();
+    if (!data.routeObj) return;
+    const md = generateRouteMarkdown(data.routeObj);
+    copyMarkdownToClipboard(
+      md,
+      formatPageTitle(data.routeObj.pageTitle, data.routeObj.route) + ' 单页诊断单'
+    );
   });
 
-  els.detailTabContent.addEventListener('click', function (e) {
-    const expandBtn = e.target.closest('[data-action="toggle-expand"]');
-    if (expandBtn) {
-      const targetId = expandBtn.getAttribute('data-target-id');
-      if (targetId) {
-        if (state.expandedIds.has(targetId)) {
-          state.expandedIds.delete(targetId);
-        } else {
-          state.expandedIds.add(targetId);
+  els.detailTabContent.addEventListener('click', async function (e) {
+    const actionEl = e.target.closest('[data-action]');
+    if (!actionEl) return;
+    const action = actionEl.getAttribute('data-action');
+
+    if (action === 'toggle-expand') {
+      const targetId = actionEl.getAttribute('data-target-id');
+      if (!targetId) return;
+      if (state.expandedIds.has(targetId)) {
+        state.expandedIds.delete(targetId);
+      } else {
+        state.expandedIds.add(targetId);
+      }
+      renderWorkspaceTabsAndContent();
+      return;
+    }
+
+    if (action === 'copy-single-ai') {
+      const anomalyId = actionEl.getAttribute('data-anomaly-id');
+      const hit = findAnomalyById(anomalyId);
+      if (!hit) return;
+      const md = generateSingleAnomalyMarkdown(hit.routeObj, hit.anomaly);
+      copyMarkdownToClipboard(md, hit.anomaly.pattern);
+      return;
+    }
+
+    if (action === 'ignore-anomaly') {
+      const anomalyId = actionEl.getAttribute('data-anomaly-id');
+      const hit = findAnomalyById(anomalyId);
+      if (!hit || state.activeTabId === null) return;
+      const a = hit.anomaly;
+      const res = await sendBgMessage({
+        type: 'IGNORE_ANOMALY',
+        tabId: state.activeTabId,
+        hostname: state.activeHostname,
+        ignoreKey: a.ignoreKey,
+        meta: {
+          kind: a.kind,
+          route: a.route,
+          pageTitle: a.pageTitle || hit.routeObj.pageTitle || '',
+          method: a.method,
+          pattern: a.pattern,
+          displayTarget: a.displayTarget,
+          title: a.title,
+          description: a.description
         }
-        renderSelectedRouteDetails();
+      });
+      if (res && res.ok) {
+        state.report = res.report;
+        renderAll();
+        showToastFeedback('已忽略该异常项，不再触发红点报警（可在「已忽略」中取消）', '');
       }
       return;
     }
 
-    const copyBtn = e.target.closest('[data-action="copy-anomaly-ai"]');
-    if (copyBtn) {
-      const anomalyId = copyBtn.getAttribute('data-anomaly-id');
-      const routeObj = getActiveRouteObject();
-      if (!routeObj || !anomalyId) return;
-      const anomaly = routeObj.anomalies.find(function (a) {
-        return a.id === anomalyId;
+    if (action === 'unignore-anomaly') {
+      const ignoreKey = actionEl.getAttribute('data-ignore-key');
+      if (!ignoreKey || state.activeTabId === null) return;
+      const res = await sendBgMessage({
+        type: 'UNIGNORE_ANOMALY',
+        tabId: state.activeTabId,
+        hostname: state.activeHostname,
+        ignoreKey: ignoreKey
       });
-      if (anomaly) {
-        const md = generateSingleAnomalyMarkdown(routeObj, anomaly);
-        copyMarkdownToClipboard(md, anomaly.pattern + ' 异常诊断单');
+      if (res && res.ok) {
+        state.report = res.report;
+        renderAll();
+        showToastFeedback('已取消忽略，该异常项已恢复正常巡检报警', '');
       }
+      return;
+    }
+
+    if (action === 'unignore-all') {
+      if (state.activeTabId === null) return;
+      const routeScope = state.selectedRoute !== ALL_PAGES_KEY ? state.selectedRoute : '';
+      const res = await sendBgMessage({
+        type: 'UNIGNORE_ANOMALY',
+        tabId: state.activeTabId,
+        hostname: state.activeHostname,
+        unignoreAll: true,
+        route: routeScope
+      });
+      if (res && res.ok) {
+        state.report = res.report;
+        state.activeDetailTab = 'anomalies';
+        renderAll();
+        showToastFeedback('已恢复全部被忽略的异常项', '');
+      }
+      return;
+    }
+
+    if (action === 'switch-to-ignored') {
+      state.activeDetailTab = 'ignored';
+      renderWorkspaceTabsAndContent();
     }
   });
 
@@ -951,19 +1439,15 @@
     els.btnToggleMdPreview.textContent = '预览 Markdown';
   });
 
-  // 监听 Service Worker 数据更新推送以及浏览器活动 Tab 切换
+  // 监听后台实时变更与标签页切换
   try {
-    if (chrome && chrome.runtime && chrome.runtime.onMessage) {
-      chrome.runtime.onMessage.addListener(function (msg) {
-        if (msg && msg.type === 'AUDIT_TAB_UPDATED') {
-          if (msg.tabId === state.activeTabId) {
-            refreshPanelData();
-          }
-        }
-      });
-    }
+    chrome.runtime.onMessage.addListener(function (msg) {
+      if (msg && msg.type === 'AUDIT_TAB_UPDATED' && msg.tabId === state.activeTabId) {
+        refreshPanelData();
+      }
+    });
 
-    if (chrome && chrome.tabs) {
+    if (chrome.tabs) {
       if (chrome.tabs.onActivated) {
         chrome.tabs.onActivated.addListener(function () {
           refreshPanelData();

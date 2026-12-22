@@ -13,7 +13,7 @@ import {
 } from './packageBuilders';
 
 const EXT_DIR = path.resolve(process.cwd(), 'public/chrome-extension');
-const FILE_NAMES = [
+const TEXT_FILE_NAMES = [
   'manifest.json',
   'inject.js',
   'bridge.js',
@@ -23,11 +23,28 @@ const FILE_NAMES = [
   'sidepanel.js'
 ];
 
+const ICON_FILE_NAMES = [
+  'icon-16.png',
+  'icon-32.png',
+  'icon-48.png',
+  'icon-128.png',
+  'icon-inactive-16.png',
+  'icon-inactive-32.png',
+  'icon-inactive-48.png',
+  'icon-inactive-128.png'
+];
+
 function loadRealFiles() {
-  return FILE_NAMES.map((name) => ({
-    name: `nested-folder/${name}`,
-    content: fs.readFileSync(path.join(EXT_DIR, name), 'utf-8')
-  }));
+  return [
+    ...TEXT_FILE_NAMES.map((name) => ({
+      name: `nested-folder/${name}`,
+      content: fs.readFileSync(path.join(EXT_DIR, name), 'utf-8')
+    })),
+    ...ICON_FILE_NAMES.map((name) => ({
+      name: `nested-folder/${name}`,
+      content: new Uint8Array(fs.readFileSync(path.join(EXT_DIR, name)))
+    }))
+  ];
 }
 
 test('buildDragDropExtensionZip places manifest.json directly at ZIP root for Chrome drag-and-drop install', () => {
@@ -66,7 +83,7 @@ test('buildCrx3Binary generates valid Cr24 v3 header, 32-char a-p Extension ID, 
   assert.equal(crxBytes.length, zipStart + zipBytes.length);
 });
 
-test('buildUnixOneClickScript extracts all 7 extension files byte-for-byte identically when executed in bash', () => {
+test('buildUnixOneClickScript extracts all 15 extension files (7 text + 8 PNG icons) byte-for-byte identically in bash', () => {
   const files = loadRealFiles();
   const script = buildUnixOneClickScript(files);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'api-audit-installer-test-'));
@@ -83,17 +100,17 @@ test('buildUnixOneClickScript extracts all 7 extension files byte-for-byte ident
       }
     });
 
-    for (const name of FILE_NAMES) {
-      const expected = fs.readFileSync(path.join(EXT_DIR, name), 'utf-8');
-      const actual = fs.readFileSync(path.join(targetDir, name), 'utf-8');
-      assert.equal(actual, expected, `${name} must extract byte-for-byte identically`);
+    for (const name of [...TEXT_FILE_NAMES, ...ICON_FILE_NAMES]) {
+      const expected = fs.readFileSync(path.join(EXT_DIR, name));
+      const actual = fs.readFileSync(path.join(targetDir, name));
+      assert.equal(Buffer.compare(actual, expected), 0, `${name} must extract byte-for-byte identically`);
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
-test('buildWindowsBatInstaller keeps cmd.exe lines well under 8191 chars and embeds valid Base64 payloads', () => {
+test('buildWindowsBatInstaller keeps cmd.exe lines well under 8191 chars and embeds valid Base64 payloads for text and PNG icons', () => {
   const files = loadRealFiles();
   const bat = buildWindowsBatInstaller(files);
   const marker = '#__PS_PAYLOAD_BEGIN__';
@@ -105,12 +122,12 @@ test('buildWindowsBatInstaller keeps cmd.exe lines well under 8191 chars and emb
     assert.ok(line.length < 400, 'Every cmd.exe batch line must be short to avoid 8191-char truncation');
   }
 
-  for (const name of FILE_NAMES) {
-    const expected = fs.readFileSync(path.join(EXT_DIR, name), 'utf-8');
-    const regex = new RegExp(`"${name.replace('.', '\\.')}"\\s*=\\s*"([A-Za-z0-9+/=]+)"`);
+  for (const name of [...TEXT_FILE_NAMES, ...ICON_FILE_NAMES]) {
+    const expected = fs.readFileSync(path.join(EXT_DIR, name));
+    const regex = new RegExp(`"${name.replace(/\./g, '\\.')}"\\s*=\\s*"([A-Za-z0-9+/=]+)"`);
     const match = bat.slice(lastIdx).match(regex);
     assert.ok(match, `Base64 payload for ${name} must exist in PowerShell section`);
-    const decoded = Buffer.from(match[1], 'base64').toString('utf-8');
-    assert.equal(decoded, expected, `Windows Base64 payload for ${name} must match original file`);
+    const decoded = Buffer.from(match[1], 'base64');
+    assert.equal(Buffer.compare(decoded, expected), 0, `Windows Base64 payload for ${name} must match original file`);
   }
 });

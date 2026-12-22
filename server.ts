@@ -10,11 +10,12 @@ import {
   buildUnixOneClickScript,
   buildWindowsBatInstaller
 } from './src/installer/packageBuilders.ts';
+import type { ZipInputFile } from './src/utils/zipBuilder.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const EXT_FILENAMES = [
+const EXT_TEXT_FILENAMES = [
   'manifest.json',
   'inject.js',
   'bridge.js',
@@ -22,6 +23,17 @@ const EXT_FILENAMES = [
   'sidepanel.html',
   'sidepanel.css',
   'sidepanel.js'
+];
+
+const EXT_BINARY_ICON_FILENAMES = [
+  'icon-16.png',
+  'icon-32.png',
+  'icon-48.png',
+  'icon-128.png',
+  'icon-inactive-16.png',
+  'icon-inactive-32.png',
+  'icon-inactive-48.png',
+  'icon-inactive-128.png'
 ];
 
 // 生成服务端持久 RSA-2048 密钥对，用于实时构建标准签名 CRX3 安装包与固定 Extension ID
@@ -35,10 +47,15 @@ const publicKeySha256 = new Uint8Array(
 
 function loadExtensionBundleArtifacts() {
   const extDir = path.join(__dirname, 'public', 'chrome-extension');
-  const files = EXT_FILENAMES.map((name) => ({
+  const textFiles: ZipInputFile[] = EXT_TEXT_FILENAMES.map((name) => ({
     name,
     content: fs.readFileSync(path.join(extDir, name), 'utf-8')
   }));
+  const iconFiles: ZipInputFile[] = EXT_BINARY_ICON_FILENAMES.map((name) => ({
+    name,
+    content: new Uint8Array(fs.readFileSync(path.join(extDir, name)))
+  }));
+  const files: ZipInputFile[] = [...textFiles, ...iconFiles];
 
   const zipBytes = buildDragDropExtensionZip(files);
   const { crxBytes, extensionId } = buildCrx3Binary({
@@ -66,7 +83,7 @@ async function startServer() {
   app.get('/api/installer/meta', (_req, res) => {
     const bundle = loadExtensionBundleArtifacts();
     res.json({
-      version: '1.0.0',
+      version: '1.1.0',
       extensionId: bundle.extensionId,
       fileCount: bundle.files.length,
       zipSizeBytes: bundle.zipBytes.byteLength,
@@ -79,15 +96,14 @@ async function startServer() {
   app.get('/api/installer/zip', (_req, res) => {
     const { zipBytes } = loadExtensionBundleArtifacts();
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="api-health-audit-v1.0.0.zip"');
+    res.setHeader('Content-Disposition', 'attachment; filename="api-health-audit-v1.1.0.zip"');
     res.send(Buffer.from(zipBytes));
   });
 
   app.get('/api/installer/crx', (_req, res) => {
     const { crxBytes } = loadExtensionBundleArtifacts();
-    // 使用 octet-stream 避免浏览器直接拦截非商店 CRX 下载，方便用户保存后拖入 chrome://extensions
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', 'attachment; filename="api-health-audit-v1.0.0.crx"');
+    res.setHeader('Content-Disposition', 'attachment; filename="api-health-audit-v1.1.0.crx"');
     res.send(Buffer.from(crxBytes));
   });
 
@@ -119,7 +135,6 @@ async function startServer() {
 
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  // 仿真业务接口：供前端在线靶场及真实 Chrome 插件进行 fetch / XHR 实测
   app.get('/api/v1/user/profile', async (req, res) => {
     await sleep(22);
     res.json({

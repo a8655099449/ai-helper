@@ -1,5 +1,5 @@
 /**
- * inject.js — 页面主世界（MAIN World）无侵入请求采集与 SPA 路由感知脚本
+ * inject.js — 页面主世界（MAIN World）无侵入请求采集、SPA 路由与页面标题感知脚本
  * 运行时机：document_start
  * 安全约束：严禁访问任何扩展特权 API，仅通过 window.postMessage 发送带专属标识的数据。
  */
@@ -22,6 +22,7 @@
 
   const MSG_SOURCE = '__API_AUDIT_EXT__';
   const BODY_MAX_LENGTH = 500;
+  const TITLE_MAX_LENGTH = 120;
   const STATIC_EXT_REGEX = /\.(?:js|mjs|cjs|css|png|jpg|jpeg|gif|webp|avif|svg|woff|woff2|ttf|otf|ico|map)$/i;
   const DEV_NOISE_TOKENS = [
     '/@vite',
@@ -44,6 +45,15 @@
     }
   }
 
+  function getPageTitle() {
+    try {
+      const raw = document && typeof document.title === 'string' ? document.title.trim() : '';
+      return raw ? raw.slice(0, TITLE_MAX_LENGTH) : '';
+    } catch (_err) {
+      return '';
+    }
+  }
+
   function emitToIsolatedWorld(type, payload) {
     try {
       window.postMessage(
@@ -60,23 +70,42 @@
   }
 
   let lastKnownRoute = getLogicalRoute();
+  let lastKnownTitle = getPageTitle();
+  let titleSyncTimer = null;
 
   function notifyRouteVisit(force) {
     try {
-      const current = getLogicalRoute();
-      if (!force && current === lastKnownRoute) {
+      const currentRoute = getLogicalRoute();
+      const currentTitle = getPageTitle();
+      if (!force && currentRoute === lastKnownRoute && currentTitle === lastKnownTitle) {
         return;
       }
-      lastKnownRoute = current;
+      lastKnownRoute = currentRoute;
+      if (currentTitle) {
+        lastKnownTitle = currentTitle;
+      }
       emitToIsolatedWorld('ROUTE_VISIT', {
-        route: current,
+        route: currentRoute,
+        pageTitle: currentTitle,
         href: window.location.href,
         timestamp: Date.now()
       });
     } catch (_err) {}
   }
 
-  // 1. SPA 路由劫持（pushState / replaceState / popstate / hashchange）
+  function scheduleAsyncTitleCheck() {
+    try {
+      if (titleSyncTimer) {
+        clearTimeout(titleSyncTimer);
+      }
+      titleSyncTimer = setTimeout(function () {
+        titleSyncTimer = null;
+        notifyRouteVisit(false);
+      }, 100);
+    } catch (_err) {}
+  }
+
+  // 1. SPA 路由与页面 Title 动态变更感知（pushState / replaceState / popstate / hashchange / MutationObserver）
   try {
     const origPushState = window.history.pushState;
     const origReplaceState = window.history.replaceState;
@@ -86,6 +115,7 @@
         const result = origPushState.apply(this, arguments);
         try {
           notifyRouteVisit(false);
+          scheduleAsyncTitleCheck();
         } catch (_err) {}
         return result;
       };
@@ -96,18 +126,53 @@
         const result = origReplaceState.apply(this, arguments);
         try {
           notifyRouteVisit(false);
+          scheduleAsyncTitleCheck();
         } catch (_err) {}
         return result;
       };
     }
 
-    window.addEventListener('popstate', function () {
-      notifyRouteVisit(false);
-    }, true);
+    window.addEventListener(
+      'popstate',
+      function () {
+        notifyRouteVisit(false);
+        scheduleAsyncTitleCheck();
+      },
+      true
+    );
 
-    window.addEventListener('hashchange', function () {
+    window.addEventListener(
+      'hashchange',
+      function () {
+        notifyRouteVisit(false);
+        scheduleAsyncTitleCheck();
+      },
+      true
+    );
+
+    const observeDocumentTitle = function () {
+      try {
+        notifyRouteVisit(false);
+        if (typeof MutationObserver === 'undefined' || !document.head) return;
+        const observer = new MutationObserver(function () {
+          scheduleAsyncTitleCheck();
+        });
+        observer.observe(document.head, {
+          subtree: true,
+          childList: true,
+          characterData: true
+        });
+      } catch (_err) {}
+    };
+
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', observeDocumentTitle, { once: true });
+    } else {
+      observeDocumentTitle();
+    }
+    window.addEventListener('load', function () {
       notifyRouteVisit(false);
-    }, true);
+    }, { once: true });
 
     notifyRouteVisit(true);
   } catch (_err) {}
@@ -287,6 +352,7 @@
               url: fullUrl,
               bodySummary: bodySummary,
               route: getLogicalRoute(),
+              pageTitle: getPageTitle(),
               timestamp: Date.now(),
               perfStart: typeof performance !== 'undefined' ? performance.now() : Date.now(),
               stack: captureBusinessStack()
@@ -305,6 +371,7 @@
               try {
                 const endPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
                 const duration = Math.max(0, Math.round(endPerf - meta.perfStart));
+                const latestTitle = meta.pageTitle || getPageTitle();
                 const sendPayload = function (finalBody) {
                   emitToIsolatedWorld('API_CALL', {
                     transport: meta.transport,
@@ -312,6 +379,7 @@
                     url: meta.url,
                     bodySummary: finalBody,
                     route: meta.route,
+                    pageTitle: latestTitle,
                     timestamp: meta.timestamp,
                     status: statusCode,
                     duration: duration,
@@ -383,6 +451,7 @@
                 const startTimestamp = Date.now();
                 const perfStart = typeof performance !== 'undefined' ? performance.now() : startTimestamp;
                 const routeAtSend = getLogicalRoute();
+                const titleAtSend = getPageTitle();
                 const bodySummary = summarizeBodySync(body);
                 const stack = captureBusinessStack();
                 const xhrInstance = this;
@@ -406,6 +475,7 @@
                         url: fullUrl,
                         bodySummary: bodySummary,
                         route: routeAtSend,
+                        pageTitle: titleAtSend || getPageTitle(),
                         timestamp: startTimestamp,
                         status: status,
                         duration: duration,
